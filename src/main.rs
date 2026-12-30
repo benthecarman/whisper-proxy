@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -33,7 +34,7 @@ const ELEVENLABS_MODELS: &[&str] = &["scribe_v2", "scribe_v1"];
 const XAI_MODELS: &[&str] = &["grok-voice-transcribe-2.0"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
+enum BuiltinProvider {
     Mistral,
     OpenAi,
     Groq,
@@ -42,65 +43,87 @@ enum Provider {
     Xai,
 }
 
-impl Provider {
-    const ALL: &[Provider] = &[
-        Provider::Mistral,
-        Provider::OpenAi,
-        Provider::Groq,
-        Provider::Deepgram,
-        Provider::ElevenLabs,
-        Provider::Xai,
+impl BuiltinProvider {
+    const ALL: &[BuiltinProvider] = &[
+        BuiltinProvider::Mistral,
+        BuiltinProvider::OpenAi,
+        BuiltinProvider::Groq,
+        BuiltinProvider::Deepgram,
+        BuiltinProvider::ElevenLabs,
+        BuiltinProvider::Xai,
     ];
 
     fn from_prefix(prefix: &str) -> Option<Self> {
         match prefix.to_ascii_lowercase().as_str() {
-            "mistral" => Some(Provider::Mistral),
-            "openai" => Some(Provider::OpenAi),
-            "groq" => Some(Provider::Groq),
-            "deepgram" => Some(Provider::Deepgram),
-            "elevenlabs" => Some(Provider::ElevenLabs),
-            "xai" => Some(Provider::Xai),
+            "mistral" => Some(BuiltinProvider::Mistral),
+            "openai" => Some(BuiltinProvider::OpenAi),
+            "groq" => Some(BuiltinProvider::Groq),
+            "deepgram" => Some(BuiltinProvider::Deepgram),
+            "elevenlabs" => Some(BuiltinProvider::ElevenLabs),
+            "xai" => Some(BuiltinProvider::Xai),
             _ => None,
         }
     }
 
     fn owned_by(self) -> &'static str {
         match self {
-            Provider::Mistral => "mistral",
-            Provider::OpenAi => "openai",
-            Provider::Groq => "groq",
-            Provider::Deepgram => "deepgram",
-            Provider::ElevenLabs => "elevenlabs",
-            Provider::Xai => "xai",
+            BuiltinProvider::Mistral => "mistral",
+            BuiltinProvider::OpenAi => "openai",
+            BuiltinProvider::Groq => "groq",
+            BuiltinProvider::Deepgram => "deepgram",
+            BuiltinProvider::ElevenLabs => "elevenlabs",
+            BuiltinProvider::Xai => "xai",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Provider::Mistral => "Mistral",
-            Provider::OpenAi => "OpenAI",
-            Provider::Groq => "Groq",
-            Provider::Deepgram => "Deepgram",
-            Provider::ElevenLabs => "ElevenLabs",
-            Provider::Xai => "xAI",
+            BuiltinProvider::Mistral => "Mistral",
+            BuiltinProvider::OpenAi => "OpenAI",
+            BuiltinProvider::Groq => "Groq",
+            BuiltinProvider::Deepgram => "Deepgram",
+            BuiltinProvider::ElevenLabs => "ElevenLabs",
+            BuiltinProvider::Xai => "xAI",
         }
     }
 
-    fn models(self) -> &'static [&'static str] {
+    fn static_models(self) -> &'static [&'static str] {
         match self {
-            Provider::Mistral => MISTRAL_MODELS,
-            Provider::OpenAi => OPENAI_MODELS,
-            Provider::Groq => GROQ_MODELS,
-            Provider::Deepgram => DEEPGRAM_MODELS,
-            Provider::ElevenLabs => ELEVENLABS_MODELS,
-            Provider::Xai => XAI_MODELS,
+            BuiltinProvider::Mistral => MISTRAL_MODELS,
+            BuiltinProvider::OpenAi => OPENAI_MODELS,
+            BuiltinProvider::Groq => GROQ_MODELS,
+            BuiltinProvider::Deepgram => DEEPGRAM_MODELS,
+            BuiltinProvider::ElevenLabs => ELEVENLABS_MODELS,
+            BuiltinProvider::Xai => XAI_MODELS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteTarget {
+    Builtin(BuiltinProvider),
+    Custom(String),
+}
+
+impl RouteTarget {
+    fn label(&self) -> String {
+        match self {
+            RouteTarget::Builtin(p) => p.label().to_string(),
+            RouteTarget::Custom(name) => format!("endpoint '{name}'"),
         }
     }
 }
 
 struct ProviderConfig {
-    api_key: String,
+    api_key: Option<String>,
     url: String,
+}
+
+struct CustomEndpoint {
+    name: String,
+    endpoint: ProviderConfig,
+    models_url: Option<String>,
+    models: Vec<String>,
 }
 
 #[derive(Default)]
@@ -111,16 +134,81 @@ struct Providers {
     deepgram: Option<ProviderConfig>,
     elevenlabs: Option<ProviderConfig>,
     xai: Option<ProviderConfig>,
+    /// Named OpenAI-compatible endpoints (including `"local"` from `LOCAL_STT_URL`
+    /// and arbitrary `STT_ENDPOINT_<NAME>_URL` entries).
+    custom: BTreeMap<String, CustomEndpoint>,
 }
 
 impl Providers {
     fn from_env() -> Self {
+        let env_map: BTreeMap<String, String> = env::vars().collect();
+        Self::from_map(&env_map)
+    }
+
+    fn from_map(vars: &BTreeMap<String, String>) -> Self {
+        let get_var = |name: &str| {
+            vars.get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         let load = |key_var: &str, url_var: &str, default_url: &str| {
-            read_non_empty_env(key_var).map(|api_key| ProviderConfig {
-                api_key,
-                url: read_non_empty_env(url_var).unwrap_or_else(|| default_url.to_string()),
+            get_var(key_var).map(|api_key| ProviderConfig {
+                api_key: Some(api_key),
+                url: get_var(url_var).unwrap_or_else(|| default_url.to_string()),
             })
         };
+
+        let mut custom = BTreeMap::new();
+        if let Some(raw_url) = get_var("LOCAL_STT_URL") {
+            let (transcription_url, models_url) = resolve_endpoint_urls(&raw_url);
+            let models = parse_csv_list(get_var("LOCAL_STT_MODELS").as_deref());
+            custom.insert(
+                "local".to_string(),
+                CustomEndpoint {
+                    name: "local".to_string(),
+                    endpoint: ProviderConfig {
+                        api_key: get_var("LOCAL_STT_API_KEY"),
+                        url: transcription_url,
+                    },
+                    models_url,
+                    models,
+                },
+            );
+        }
+
+        for (key, value) in vars {
+            let Some(rest) = key.strip_prefix("STT_ENDPOINT_") else {
+                continue;
+            };
+            let Some(raw_name) = rest.strip_suffix("_URL") else {
+                continue;
+            };
+            let trimmed_url = value.trim();
+            if raw_name.is_empty() || trimmed_url.is_empty() {
+                continue;
+            }
+            let name = normalize_endpoint_name(raw_name);
+            if name.is_empty() || BuiltinProvider::from_prefix(&name).is_some() {
+                continue;
+            }
+            let api_key = get_var(&format!("STT_ENDPOINT_{raw_name}_API_KEY"));
+            let models =
+                parse_csv_list(get_var(&format!("STT_ENDPOINT_{raw_name}_MODELS")).as_deref());
+            let (transcription_url, models_url) = resolve_endpoint_urls(trimmed_url);
+            custom.insert(
+                name.clone(),
+                CustomEndpoint {
+                    name,
+                    endpoint: ProviderConfig {
+                        api_key,
+                        url: transcription_url,
+                    },
+                    models_url,
+                    models,
+                },
+            );
+        }
+
         Self {
             mistral: load("MISTRAL_API_KEY", "MISTRAL_STT_URL", DEFAULT_MISTRAL_URL),
             openai: load("OPENAI_API_KEY", "OPENAI_STT_URL", DEFAULT_OPENAI_URL),
@@ -132,26 +220,69 @@ impl Providers {
                 DEFAULT_ELEVENLABS_URL,
             ),
             xai: load("XAI_API_KEY", "XAI_STT_URL", DEFAULT_XAI_URL),
+            custom,
         }
     }
 
-    fn get(&self, provider: Provider) -> Option<&ProviderConfig> {
+    fn get_builtin(&self, provider: BuiltinProvider) -> Option<&ProviderConfig> {
         match provider {
-            Provider::Mistral => self.mistral.as_ref(),
-            Provider::OpenAi => self.openai.as_ref(),
-            Provider::Groq => self.groq.as_ref(),
-            Provider::Deepgram => self.deepgram.as_ref(),
-            Provider::ElevenLabs => self.elevenlabs.as_ref(),
-            Provider::Xai => self.xai.as_ref(),
+            BuiltinProvider::Mistral => self.mistral.as_ref(),
+            BuiltinProvider::OpenAi => self.openai.as_ref(),
+            BuiltinProvider::Groq => self.groq.as_ref(),
+            BuiltinProvider::Deepgram => self.deepgram.as_ref(),
+            BuiltinProvider::ElevenLabs => self.elevenlabs.as_ref(),
+            BuiltinProvider::Xai => self.xai.as_ref(),
         }
     }
 
-    fn configured_providers(&self) -> Vec<Provider> {
-        Provider::ALL
+    fn get(&self, target: &RouteTarget) -> Option<&ProviderConfig> {
+        match target {
+            RouteTarget::Builtin(p) => self.get_builtin(*p),
+            RouteTarget::Custom(name) => self.custom.get(name).map(|e| &e.endpoint),
+        }
+    }
+
+    fn configured_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = BuiltinProvider::ALL
             .iter()
             .copied()
-            .filter(|&p| self.get(p).is_some())
-            .collect()
+            .filter(|&p| self.get_builtin(p).is_some())
+            .map(|p| p.owned_by().to_string())
+            .collect();
+        names.extend(self.custom.keys().cloned());
+        names
+    }
+
+    fn default_model(&self) -> Option<String> {
+        for &p in BuiltinProvider::ALL {
+            if self.get_builtin(p).is_some() {
+                return Some(p.static_models()[0].to_string());
+            }
+        }
+        if let Some(local) = self.custom.get("local") {
+            return Some(
+                local
+                    .models
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "local/whisper-1".to_string()),
+            );
+        }
+        self.custom.values().next().map(|ep| {
+            ep.models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{}/whisper-1", ep.name))
+        })
+    }
+
+    fn find_explicit_custom_model(&self, model: &str) -> Option<&str> {
+        for ep in self.custom.values() {
+            if ep.models.iter().any(|m| m == model) {
+                return Some(ep.name.as_str());
+            }
+        }
+        None
     }
 }
 
@@ -161,6 +292,7 @@ struct Config {
     providers: Providers,
     vocabulary: Vec<String>,
     agent: ureq::Agent,
+    discovery_agent: ureq::Agent,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +337,18 @@ struct DeepgramAlternative {
     transcript: String,
 }
 
+#[derive(Deserialize)]
+struct UpstreamModelsList {
+    #[serde(default)]
+    data: Vec<UpstreamModelItem>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamModelItem {
+    #[serde(default)]
+    id: String,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct TranscriptionResponse {
     text: String,
@@ -222,7 +366,7 @@ struct ModelsListResponse {
 struct ModelEntry {
     id: String,
     object: &'static str,
-    owned_by: &'static str,
+    owned_by: String,
 }
 
 #[derive(Serialize)]
@@ -257,6 +401,41 @@ fn read_non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn normalize_endpoint_name(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn parse_csv_list(raw: Option<&str>) -> Vec<String> {
+    let mut items = Vec::new();
+    if let Some(csv) = raw {
+        for part in csv.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !items.iter().any(|existing| existing == trimmed) {
+                items.push(trimmed.to_string());
+            }
+        }
+    }
+    items
+}
+
+/// Normalizes an OpenAI-compatible or custom STT URL into
+/// `(transcription_url, optional_models_url)`.
+/// Accepts an OpenAI-style `/v1` base URL, a full `/audio/transcriptions` URL,
+/// or a custom endpoint such as `whisper.cpp`'s `/inference`.
+fn resolve_endpoint_urls(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/audio/transcriptions") {
+        (trimmed.to_string(), Some(format!("{prefix}/models")))
+    } else if trimmed.ends_with("/v1") {
+        (
+            format!("{trimmed}/audio/transcriptions"),
+            Some(format!("{trimmed}/models")),
+        )
+    } else {
+        (trimmed.to_string(), None)
+    }
+}
+
 fn parse_vocabulary(file_contents: Option<&str>, env_csv: Option<&str>) -> Vec<String> {
     let mut vocabulary: Vec<String> = Vec::new();
     let mut push_unique = |term: &str| {
@@ -288,17 +467,18 @@ fn parse_vocabulary(file_contents: Option<&str>, env_csv: Option<&str>) -> Vec<S
 
 fn main() {
     let providers = Providers::from_env();
-    let configured = providers.configured_providers();
+    let configured = providers.configured_names();
 
     if configured.is_empty() {
         eprintln!(
-            "No STT provider keys configured (set one or more of MISTRAL_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, DEEPGRAM_API_KEY, ELEVENLABS_API_KEY, XAI_API_KEY)"
+            "No STT providers configured (set one or more of MISTRAL_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, DEEPGRAM_API_KEY, ELEVENLABS_API_KEY, XAI_API_KEY, LOCAL_STT_URL, or STT_ENDPOINT_<NAME>_URL)"
         );
         std::process::exit(1);
     }
 
-    let default_model =
-        read_non_empty_env("DEFAULT_STT_MODEL").unwrap_or_else(|| configured[0].models()[0].into());
+    let default_model = read_non_empty_env("DEFAULT_STT_MODEL")
+        .or_else(|| providers.default_model())
+        .expect("at least one provider is configured");
 
     if let Err(err) = resolve_route(Some(&default_model), &default_model, &providers) {
         eprintln!("Invalid DEFAULT_STT_MODEL ({default_model}): {err}");
@@ -322,15 +502,20 @@ fn main() {
         .http_status_as_error(false)
         .build()
         .into();
+    let discovery_agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .build()
+        .into();
 
     let listen = format!("{host}:{port}");
-    let provider_names: Vec<&str> = configured.iter().map(|p| p.owned_by()).collect();
     let config = Config {
         listen: listen.clone(),
         default_model,
         providers,
         vocabulary,
         agent,
+        discovery_agent,
     };
 
     let server = Server::http(&config.listen).unwrap_or_else(|err| {
@@ -341,7 +526,7 @@ fn main() {
         "whisper-proxy listening on http://{} (default: {}, providers: [{}], vocabulary: {} terms)",
         config.listen,
         config.default_model,
-        provider_names.join(", "),
+        configured.join(", "),
         config.vocabulary.len(),
     );
 
@@ -350,21 +535,43 @@ fn main() {
     }
 }
 
-/// Maps a model ID (or explicit `<provider>/<model>` pair) to its upstream provider
-/// and upstream model name. Generic placeholders such as `whisper-1` return `None`
-/// so callers fall back to `DEFAULT_STT_MODEL`.
-fn parse_provider_and_model(raw: &str) -> Option<(Provider, &str)> {
+fn is_local_model_prefix(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("parakeet-")
+        || lower.starts_with("distil-whisper")
+        || lower.starts_with("faster-whisper")
+        || lower.starts_with("ggml-")
+        || lower.starts_with("systran/")
+        || lower.starts_with("mlx-community/")
+}
+
+/// Maps a model ID (or explicit `<provider>/<model>` pair) to its upstream target
+/// and upstream model name. Explicit `<endpoint>_MODELS` entries take priority over
+/// built-in heuristics. Generic placeholders such as `whisper-1` return `None` so
+/// callers fall back to `DEFAULT_STT_MODEL`.
+fn parse_route_target<'a>(raw: &'a str, providers: &Providers) -> Option<(RouteTarget, &'a str)> {
     if let Some((prefix, rest)) = raw.split_once('/') {
         let model = rest.trim();
-        if !model.is_empty()
-            && let Some(provider) = Provider::from_prefix(prefix.trim())
-        {
-            return Some((provider, model));
+        let norm_prefix = normalize_endpoint_name(prefix);
+        if !model.is_empty() {
+            if let Some(provider) = BuiltinProvider::from_prefix(&norm_prefix) {
+                return Some((RouteTarget::Builtin(provider), model));
+            }
+            if providers.custom.contains_key(&norm_prefix) {
+                return Some((RouteTarget::Custom(norm_prefix), model));
+            }
+            if norm_prefix == "local" {
+                return Some((RouteTarget::Custom("local".to_string()), model));
+            }
         }
     }
 
+    if let Some(endpoint_name) = providers.find_explicit_custom_model(raw) {
+        return Some((RouteTarget::Custom(endpoint_name.to_string()), raw));
+    }
+
     if raw.starts_with("voxtral-") {
-        Some((Provider::Mistral, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::Mistral), raw))
     } else if raw == "gpt-transcribe"
         || raw.starts_with("gpt-transcribe-")
         || raw == "gpt-4o-transcribe"
@@ -372,15 +579,17 @@ fn parse_provider_and_model(raw: &str) -> Option<(Provider, &str)> {
         || raw == "gpt-4o-mini-transcribe"
         || raw.starts_with("gpt-4o-mini-transcribe-")
     {
-        Some((Provider::OpenAi, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::OpenAi), raw))
     } else if raw.starts_with("whisper-large-") {
-        Some((Provider::Groq, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::Groq), raw))
     } else if raw.starts_with("nova-") {
-        Some((Provider::Deepgram, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::Deepgram), raw))
     } else if raw.starts_with("scribe_") || raw.starts_with("scribe-") {
-        Some((Provider::ElevenLabs, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::ElevenLabs), raw))
     } else if raw.starts_with("grok-") {
-        Some((Provider::Xai, raw))
+        Some((RouteTarget::Builtin(BuiltinProvider::Xai), raw))
+    } else if is_local_model_prefix(raw) {
+        Some((RouteTarget::Custom("local".to_string()), raw))
     } else {
         None
     }
@@ -390,21 +599,21 @@ fn resolve_route<'a>(
     requested: Option<&'a str>,
     default_model: &'a str,
     providers: &Providers,
-) -> Result<(Provider, &'a str), String> {
+) -> Result<(RouteTarget, &'a str), String> {
     let trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
-    let (provider, model) = match trimmed.and_then(parse_provider_and_model) {
+    let (target, model) = match trimmed.and_then(|m| parse_route_target(m, providers)) {
         Some(pair) => pair,
-        None => parse_provider_and_model(default_model)
+        None => parse_route_target(default_model, providers)
             .ok_or_else(|| format!("Unsupported default model: {default_model}"))?,
     };
 
-    if providers.get(provider).is_none() {
+    if providers.get(&target).is_none() {
         return Err(format!(
-            "{} provider is not configured for model '{model}'",
-            provider.label()
+            "{} is not configured for model '{model}'",
+            target.label()
         ));
     }
-    Ok((provider, model))
+    Ok((target, model))
 }
 
 fn handle_request(req: Request, cfg: &Config) {
@@ -414,7 +623,8 @@ fn handle_request(req: Request, cfg: &Config) {
             respond_json(req, 200, r#"{"status":"ok"}"#);
         }
         (Method::Get, "/v1/models") => {
-            let body = models_list_json(&cfg.default_model, &cfg.providers);
+            let discovered = discover_custom_models(&cfg.discovery_agent, &cfg.providers);
+            let body = models_list_json(&cfg.default_model, &cfg.providers, &discovered);
             respond_json(req, 200, &body);
         }
         (Method::Post, "/v1/audio/transcriptions") => handle_transcription(req, cfg),
@@ -422,27 +632,101 @@ fn handle_request(req: Request, cfg: &Config) {
     }
 }
 
-fn models_list_json(default_model: &str, providers: &Providers) -> String {
+fn discover_endpoint_models(agent: &ureq::Agent, endpoint: &CustomEndpoint) -> Vec<String> {
+    let Some(models_url) = endpoint.models_url.as_deref() else {
+        return Vec::new();
+    };
+
+    let req = agent.get(models_url).header("Accept", "application/json");
+    let req = match endpoint.endpoint.api_key.as_deref() {
+        Some(key) => req.header("Authorization", &format!("Bearer {key}")),
+        None => req,
+    };
+
+    let mut res = match req.call() {
+        Ok(res) if (200..300).contains(&res.status().as_u16()) => res,
+        _ => return Vec::new(),
+    };
+    let Ok(text) = res.body_mut().read_to_string() else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<UpstreamModelsList>(&text) else {
+        return Vec::new();
+    };
+
+    let mut ids = Vec::new();
+    for item in parsed.data {
+        let id = item.id.trim();
+        if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+fn discover_custom_models(
+    agent: &ureq::Agent,
+    providers: &Providers,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (name, ep) in &providers.custom {
+        let ids = discover_endpoint_models(agent, ep);
+        if !ids.is_empty() {
+            out.insert(name.clone(), ids);
+        }
+    }
+    out
+}
+
+fn advertise_custom_model_id(endpoint_name: &str, raw: &str, providers: &Providers) -> String {
+    match parse_route_target(raw, providers) {
+        Some((RouteTarget::Custom(ref target_name), _)) if target_name == endpoint_name => {
+            raw.to_string()
+        }
+        _ => format!("{endpoint_name}/{raw}"),
+    }
+}
+
+fn models_list_json(
+    default_model: &str,
+    providers: &Providers,
+    discovered_custom: &BTreeMap<String, Vec<String>>,
+) -> String {
     let mut entries: Vec<ModelEntry> = Vec::new();
-    let mut push_unique = |id: &str, provider: Provider| {
+    let mut push_unique = |id: &str, owned_by: &str| {
         if !entries.iter().any(|e| e.id == id) {
             entries.push(ModelEntry {
                 id: id.to_string(),
                 object: "model",
-                owned_by: provider.owned_by(),
+                owned_by: owned_by.to_string(),
             });
         }
     };
 
-    if let Some((provider, _)) = parse_provider_and_model(default_model)
-        && providers.get(provider).is_some()
+    if let Some((target, _)) = parse_route_target(default_model, providers)
+        && providers.get(&target).is_some()
     {
-        push_unique(default_model, provider);
+        let owner = match &target {
+            RouteTarget::Builtin(p) => p.owned_by(),
+            RouteTarget::Custom(name) => name.as_str(),
+        };
+        push_unique(default_model, owner);
     }
-    for &provider in Provider::ALL {
-        if providers.get(provider).is_some() {
-            for &model in provider.models() {
-                push_unique(model, provider);
+    for &provider in BuiltinProvider::ALL {
+        if providers.get_builtin(provider).is_some() {
+            for &model in provider.static_models() {
+                push_unique(model, provider.owned_by());
+            }
+        }
+    }
+    for (name, ep) in &providers.custom {
+        for model in &ep.models {
+            push_unique(model, name);
+        }
+        if let Some(ids) = discovered_custom.get(name) {
+            for model in ids {
+                let advertised = advertise_custom_model_id(name, model, providers);
+                push_unique(&advertised, name);
             }
         }
     }
@@ -510,7 +794,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         return;
     }
 
-    let (provider, model) =
+    let (target, model) =
         match resolve_route(form.model.as_deref(), &cfg.default_model, &cfg.providers) {
             Ok(route) => route,
             Err(msg) => {
@@ -520,7 +804,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         };
     let provider_cfg = cfg
         .providers
-        .get(provider)
+        .get(&target)
         .expect("checked by resolve_route");
     let language = normalize_language(form.language.as_deref());
     let prompt = form
@@ -531,7 +815,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
 
     let upstream_res = send_upstream_request(
         &cfg.agent,
-        provider,
+        &target,
         provider_cfg,
         model,
         language.as_deref(),
@@ -543,7 +827,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
     let mut upstream_res = match upstream_res {
         Ok(res) => res,
         Err(err) => {
-            eprintln!("{} STT request failed: {err}", provider.label());
+            eprintln!("{} STT request failed: {err}", target.label());
             respond_error(req, 502, "Upstream STT request failed");
             return;
         }
@@ -553,7 +837,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
     let upstream_text = match upstream_res.body_mut().read_to_string() {
         Ok(text) => text,
         Err(err) => {
-            eprintln!("Failed reading {} STT response: {err}", provider.label());
+            eprintln!("Failed reading {} STT response: {err}", target.label());
             respond_error(req, 502, "Failed reading upstream STT response");
             return;
         }
@@ -561,16 +845,16 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
 
     if !(200..300).contains(&status) {
         let preview: String = upstream_text.chars().take(200).collect();
-        eprintln!("{} STT failed: HTTP {status} {preview}", provider.label());
+        eprintln!("{} STT failed: HTTP {status} {preview}", target.label());
         let msg = format!("Upstream STT error (HTTP {status})");
         respond_error(req, status, &msg);
         return;
     }
 
-    let out = match parse_upstream_response(provider, &upstream_text) {
+    let out = match parse_upstream_response(&target, &upstream_text) {
         Ok(out) => out,
         Err(err) => {
-            eprintln!("Failed parsing {} STT JSON: {err}", provider.label());
+            eprintln!("Failed parsing {} STT JSON: {err}", target.label());
             respond_error(req, 502, "Invalid JSON from upstream STT");
             return;
         }
@@ -588,7 +872,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
 #[allow(clippy::too_many_arguments)]
 fn send_upstream_request(
     agent: &ureq::Agent,
-    provider: Provider,
+    target: &RouteTarget,
     provider_cfg: &ProviderConfig,
     model: &str,
     language: Option<&str>,
@@ -596,18 +880,21 @@ fn send_upstream_request(
     vocabulary: &[String],
     file: &UploadedFile,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    if provider == Provider::Deepgram {
+    if matches!(target, RouteTarget::Builtin(BuiltinProvider::Deepgram)) {
         let url = build_deepgram_url(&provider_cfg.url, model, language, vocabulary);
-        return agent
+        let req = agent
             .post(&url)
-            .header("Authorization", &format!("Token {}", provider_cfg.api_key))
-            .header("Content-Type", &sanitize_header_value(&file.content_type))
-            .send(&file.data[..]);
+            .header("Content-Type", &sanitize_header_value(&file.content_type));
+        let req = match provider_cfg.api_key.as_deref() {
+            Some(key) => req.header("Authorization", &format!("Token {key}")),
+            None => req,
+        };
+        return req.send(&file.data[..]);
     }
 
     let out_boundary = make_boundary();
     let out_body = build_upstream_multipart(
-        provider,
+        target,
         &out_boundary,
         model,
         language,
@@ -620,19 +907,22 @@ fn send_upstream_request(
         "Content-Type",
         &format!("multipart/form-data; boundary={out_boundary}"),
     );
-    let req = match provider {
-        Provider::ElevenLabs => req.header("xi-api-key", &provider_cfg.api_key),
-        _ => req.header("Authorization", &format!("Bearer {}", provider_cfg.api_key)),
+    let req = match (target, provider_cfg.api_key.as_deref()) {
+        (RouteTarget::Builtin(BuiltinProvider::ElevenLabs), Some(key)) => {
+            req.header("xi-api-key", key)
+        }
+        (_, Some(key)) => req.header("Authorization", &format!("Bearer {key}")),
+        (_, None) => req,
     };
     req.send(&out_body[..])
 }
 
 fn parse_upstream_response(
-    provider: Provider,
+    target: &RouteTarget,
     body: &str,
 ) -> Result<TranscriptionResponse, serde_json::Error> {
-    match provider {
-        Provider::Deepgram => {
+    match target {
+        RouteTarget::Builtin(BuiltinProvider::Deepgram) => {
             let parsed: DeepgramUpstreamResponse = serde_json::from_str(body)?;
             let channel = parsed.results.channels.into_iter().next();
             let (text, language) = match channel {
@@ -649,14 +939,14 @@ fn parse_upstream_response(
             };
             Ok(TranscriptionResponse { text, language })
         }
-        Provider::ElevenLabs => {
+        RouteTarget::Builtin(BuiltinProvider::ElevenLabs) => {
             let parsed: ElevenLabsUpstreamResponse = serde_json::from_str(body)?;
             Ok(TranscriptionResponse {
                 text: parsed.text,
                 language: parsed.language_code.filter(|s| !s.is_empty()),
             })
         }
-        Provider::Mistral | Provider::OpenAi | Provider::Groq | Provider::Xai => {
+        _ => {
             let parsed: StandardUpstreamResponse = serde_json::from_str(body)?;
             Ok(TranscriptionResponse {
                 text: parsed.text,
@@ -939,7 +1229,7 @@ fn sanitize_header_value(raw: &str) -> String {
 }
 
 fn build_upstream_multipart(
-    provider: Provider,
+    target: &RouteTarget,
     boundary: &str,
     model: &str,
     language: Option<&str>,
@@ -949,8 +1239,8 @@ fn build_upstream_multipart(
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(file.data.len() + 4096);
 
-    match provider {
-        Provider::Mistral => {
+    match target {
+        RouteTarget::Builtin(BuiltinProvider::Mistral) => {
             append_text_field(&mut buf, boundary, "model", model);
             if let Some(lang) = language {
                 append_text_field(&mut buf, boundary, "language", lang);
@@ -959,7 +1249,8 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "context_bias", term);
             }
         }
-        Provider::OpenAi | Provider::Groq => {
+        RouteTarget::Builtin(BuiltinProvider::OpenAi | BuiltinProvider::Groq)
+        | RouteTarget::Custom(_) => {
             append_text_field(&mut buf, boundary, "model", model);
             if let Some(lang) = language {
                 append_text_field(&mut buf, boundary, "language", lang);
@@ -968,7 +1259,7 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "prompt", &combined);
             }
         }
-        Provider::ElevenLabs => {
+        RouteTarget::Builtin(BuiltinProvider::ElevenLabs) => {
             append_text_field(&mut buf, boundary, "model_id", model);
             if let Some(lang) = language {
                 append_text_field(&mut buf, boundary, "language_code", lang);
@@ -979,7 +1270,7 @@ fn build_upstream_multipart(
                 }
             }
         }
-        Provider::Xai => {
+        RouteTarget::Builtin(BuiltinProvider::Xai) => {
             append_text_field(&mut buf, boundary, "model", model);
             // xAI requires language when format=true.
             append_text_field(&mut buf, boundary, "format", "true");
@@ -988,7 +1279,9 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "keyterm", term);
             }
         }
-        Provider::Deepgram => unreachable!("Deepgram sends raw audio body"),
+        RouteTarget::Builtin(BuiltinProvider::Deepgram) => {
+            unreachable!("Deepgram sends raw audio body")
+        }
     }
 
     let safe_name = sanitize_header_value(&file.filename);
@@ -1011,21 +1304,31 @@ fn build_upstream_multipart(
 mod tests {
     use super::*;
 
+    fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
     fn all_providers() -> Providers {
-        let cfg = |url: &str| {
-            Some(ProviderConfig {
-                api_key: "test-key".into(),
-                url: url.into(),
-            })
-        };
-        Providers {
-            mistral: cfg(DEFAULT_MISTRAL_URL),
-            openai: cfg(DEFAULT_OPENAI_URL),
-            groq: cfg(DEFAULT_GROQ_URL),
-            deepgram: cfg(DEFAULT_DEEPGRAM_URL),
-            elevenlabs: cfg(DEFAULT_ELEVENLABS_URL),
-            xai: cfg(DEFAULT_XAI_URL),
-        }
+        Providers::from_map(&env_map(&[
+            ("MISTRAL_API_KEY", "test-key"),
+            ("OPENAI_API_KEY", "test-key"),
+            ("GROQ_API_KEY", "test-key"),
+            ("DEEPGRAM_API_KEY", "test-key"),
+            ("ELEVENLABS_API_KEY", "test-key"),
+            ("XAI_API_KEY", "test-key"),
+            ("LOCAL_STT_URL", "http://127.0.0.1:8000/v1"),
+            ("LOCAL_STT_MODELS", "parakeet-tdt-0.6b-v2"),
+            (
+                "STT_ENDPOINT_FIREWORKS_URL",
+                "https://audio-turbo.us-virginia-1.direct.fireworks.ai/v1",
+            ),
+            ("STT_ENDPOINT_FIREWORKS_API_KEY", "fw-key"),
+            ("STT_ENDPOINT_FIREWORKS_MODELS", "whisper-v3-turbo"),
+            ("STT_ENDPOINT_DGX_SPARK_URL", "http://spark:8000/v1"),
+        ]))
     }
 
     fn make_pcm16_wav(samples: &[i16]) -> Vec<u8> {
@@ -1051,59 +1354,129 @@ mod tests {
     }
 
     #[test]
-    fn routes_models_across_all_providers_and_explicit_prefixes() {
+    fn normalizes_endpoint_urls() {
+        assert_eq!(
+            resolve_endpoint_urls("http://127.0.0.1:8000/v1"),
+            (
+                "http://127.0.0.1:8000/v1/audio/transcriptions".into(),
+                Some("http://127.0.0.1:8000/v1/models".into())
+            )
+        );
+        assert_eq!(
+            resolve_endpoint_urls("http://127.0.0.1:8000/v1/"),
+            (
+                "http://127.0.0.1:8000/v1/audio/transcriptions".into(),
+                Some("http://127.0.0.1:8000/v1/models".into())
+            )
+        );
+        assert_eq!(
+            resolve_endpoint_urls("http://127.0.0.1:8000/v1/audio/transcriptions"),
+            (
+                "http://127.0.0.1:8000/v1/audio/transcriptions".into(),
+                Some("http://127.0.0.1:8000/v1/models".into())
+            )
+        );
+        // whisper.cpp whisper-server uses /inference directly without /v1/models.
+        assert_eq!(
+            resolve_endpoint_urls("http://127.0.0.1:8080/inference"),
+            ("http://127.0.0.1:8080/inference".into(), None)
+        );
+    }
+
+    #[test]
+    fn routes_builtin_local_and_arbitrary_endpoints() {
         let p = all_providers();
         let def = MISTRAL_MODELS[0];
 
         assert_eq!(
             resolve_route(Some("voxtral-mini-transcribe-3-1"), def, &p).unwrap(),
-            (Provider::Mistral, "voxtral-mini-transcribe-3-1")
+            (
+                RouteTarget::Builtin(BuiltinProvider::Mistral),
+                "voxtral-mini-transcribe-3-1"
+            )
         );
         assert_eq!(
             resolve_route(Some("gpt-transcribe"), def, &p).unwrap(),
-            (Provider::OpenAi, "gpt-transcribe")
-        );
-        assert_eq!(
-            resolve_route(Some("gpt-4o-mini-transcribe"), def, &p).unwrap(),
-            (Provider::OpenAi, "gpt-4o-mini-transcribe")
+            (
+                RouteTarget::Builtin(BuiltinProvider::OpenAi),
+                "gpt-transcribe"
+            )
         );
         assert_eq!(
             resolve_route(Some("whisper-large-v3-turbo"), def, &p).unwrap(),
-            (Provider::Groq, "whisper-large-v3-turbo")
+            (
+                RouteTarget::Builtin(BuiltinProvider::Groq),
+                "whisper-large-v3-turbo"
+            )
         );
         assert_eq!(
             resolve_route(Some("nova-3"), def, &p).unwrap(),
-            (Provider::Deepgram, "nova-3")
+            (RouteTarget::Builtin(BuiltinProvider::Deepgram), "nova-3")
         );
         assert_eq!(
             resolve_route(Some("scribe_v2"), def, &p).unwrap(),
-            (Provider::ElevenLabs, "scribe_v2")
+            (
+                RouteTarget::Builtin(BuiltinProvider::ElevenLabs),
+                "scribe_v2"
+            )
         );
         assert_eq!(
             resolve_route(Some("grok-voice-transcribe-2.0"), def, &p).unwrap(),
-            (Provider::Xai, "grok-voice-transcribe-2.0")
+            (
+                RouteTarget::Builtin(BuiltinProvider::Xai),
+                "grok-voice-transcribe-2.0"
+            )
         );
-        // Explicit provider prefix overrides generic names like whisper-1.
+        // Local endpoint via explicit LOCAL_STT_MODELS, local-only prefixes, and prefix override.
+        assert_eq!(
+            resolve_route(Some("parakeet-tdt-0.6b-v2"), def, &p).unwrap(),
+            (RouteTarget::Custom("local".into()), "parakeet-tdt-0.6b-v2")
+        );
+        assert_eq!(
+            resolve_route(Some("Systran/faster-whisper-large-v3"), def, &p).unwrap(),
+            (
+                RouteTarget::Custom("local".into()),
+                "Systran/faster-whisper-large-v3"
+            )
+        );
+        assert_eq!(
+            resolve_route(Some("local/whisper-large-v3-turbo"), def, &p).unwrap(),
+            (
+                RouteTarget::Custom("local".into()),
+                "whisper-large-v3-turbo"
+            )
+        );
+        // Arbitrary named endpoints via explicit models list or <name>/<model> prefix.
+        assert_eq!(
+            resolve_route(Some("whisper-v3-turbo"), def, &p).unwrap(),
+            (RouteTarget::Custom("fireworks".into()), "whisper-v3-turbo")
+        );
+        assert_eq!(
+            resolve_route(Some("fireworks/whisper-v3"), def, &p).unwrap(),
+            (RouteTarget::Custom("fireworks".into()), "whisper-v3")
+        );
+        assert_eq!(
+            resolve_route(Some("dgx-spark/voxtral-mini-3b"), def, &p).unwrap(),
+            (RouteTarget::Custom("dgx-spark".into()), "voxtral-mini-3b")
+        );
+        // Explicit built-in prefix overrides generic placeholders like whisper-1.
         assert_eq!(
             resolve_route(Some("openai/whisper-1"), def, &p).unwrap(),
-            (Provider::OpenAi, "whisper-1")
+            (RouteTarget::Builtin(BuiltinProvider::OpenAi), "whisper-1")
         );
         // Unprefixed whisper-1 and omitted model fall back to DEFAULT_STT_MODEL.
         assert_eq!(
             resolve_route(Some("whisper-1"), def, &p).unwrap(),
-            (Provider::Mistral, def)
+            (RouteTarget::Builtin(BuiltinProvider::Mistral), def)
         );
         assert_eq!(
             resolve_route(None, def, &p).unwrap(),
-            (Provider::Mistral, def)
+            (RouteTarget::Builtin(BuiltinProvider::Mistral), def)
         );
 
-        let mistral_only = Providers {
-            mistral: p.mistral,
-            ..Providers::default()
-        };
+        let mistral_only = Providers::from_map(&env_map(&[("MISTRAL_API_KEY", "k")]));
         assert!(resolve_route(Some("gpt-transcribe"), def, &mistral_only).is_err());
-        assert!(resolve_route(Some("nova-3"), def, &mistral_only).is_err());
+        assert!(resolve_route(Some("parakeet-tdt-0.6b-v2"), def, &mistral_only).is_err());
     }
 
     #[test]
@@ -1121,7 +1494,8 @@ mod tests {
 
         let body = r#"{"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"hello world"}]}]}}"#;
         assert_eq!(
-            parse_upstream_response(Provider::Deepgram, body).unwrap(),
+            parse_upstream_response(&RouteTarget::Builtin(BuiltinProvider::Deepgram), body)
+                .unwrap(),
             TranscriptionResponse {
                 text: "hello world".into(),
                 language: Some("en".into()),
@@ -1139,7 +1513,7 @@ mod tests {
         let vocab = vec!["NixOS".to_string(), "Hugging Face".to_string()];
 
         let el_body = String::from_utf8(build_upstream_multipart(
-            Provider::ElevenLabs,
+            &RouteTarget::Builtin(BuiltinProvider::ElevenLabs),
             "b1",
             "scribe_v2",
             Some("en"),
@@ -1154,7 +1528,7 @@ mod tests {
         assert!(el_body.contains("name=\"keyterms\"\r\n\r\nHugging Face"));
 
         let el_v1_body = String::from_utf8(build_upstream_multipart(
-            Provider::ElevenLabs,
+            &RouteTarget::Builtin(BuiltinProvider::ElevenLabs),
             "b1",
             "scribe_v1",
             None,
@@ -1167,7 +1541,7 @@ mod tests {
 
         assert_eq!(
             parse_upstream_response(
-                Provider::ElevenLabs,
+                &RouteTarget::Builtin(BuiltinProvider::ElevenLabs),
                 r#"{"text":"hi there","language_code":"en"}"#
             )
             .unwrap(),
@@ -1178,7 +1552,7 @@ mod tests {
         );
 
         let openai_body = String::from_utf8(build_upstream_multipart(
-            Provider::OpenAi,
+            &RouteTarget::Builtin(BuiltinProvider::OpenAi),
             "b1",
             "gpt-transcribe",
             Some("en"),
@@ -1272,15 +1646,31 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_configured_provider_models() {
-        let subset = Providers {
-            mistral: all_providers().mistral,
-            openai: all_providers().openai,
-            deepgram: all_providers().deepgram,
-            ..Providers::default()
-        };
+    fn lists_only_configured_providers_and_prefixes_colliding_custom_models() {
+        let subset = Providers::from_map(&env_map(&[
+            ("MISTRAL_API_KEY", "k"),
+            ("GROQ_API_KEY", "k"),
+            ("LOCAL_STT_URL", "http://127.0.0.1:8000/v1"),
+            ("LOCAL_STT_MODELS", "parakeet-tdt-0.6b-v2"),
+            ("STT_ENDPOINT_SPARK_URL", "http://spark:8000/v1"),
+        ]));
+        let mut discovered = BTreeMap::new();
+        discovered.insert(
+            "local".to_string(),
+            vec![
+                "Systran/faster-whisper-large-v3".to_string(),
+                "whisper-large-v3-turbo".to_string(),
+                "custom-local-stt".to_string(),
+            ],
+        );
+        discovered.insert(
+            "spark".to_string(),
+            vec!["voxtral-mini-3b".to_string(), "my-whisper".to_string()],
+        );
+
         let parsed: serde_json::Value =
-            serde_json::from_str(&models_list_json("gpt-transcribe", &subset)).expect("valid json");
+            serde_json::from_str(&models_list_json(MISTRAL_MODELS[0], &subset, &discovered))
+                .expect("valid json");
         assert_eq!(parsed["object"], "list");
         let ids: Vec<&str> = parsed["data"]
             .as_array()
@@ -1291,14 +1681,55 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                "gpt-transcribe",
                 "voxtral-small-transcribe-3-1",
                 "voxtral-mini-transcribe-3-1",
-                "gpt-4o-transcribe",
-                "gpt-4o-mini-transcribe",
-                "nova-3",
-                "nova-2",
+                "whisper-large-v3-turbo",
+                "whisper-large-v3",
+                "parakeet-tdt-0.6b-v2",
+                "Systran/faster-whisper-large-v3",
+                "local/whisper-large-v3-turbo",
+                "local/custom-local-stt",
+                "spark/voxtral-mini-3b",
+                "spark/my-whisper",
             ]
         );
+        // Every advertised model ID resolves cleanly to its owning endpoint.
+        for id in ids {
+            assert!(resolve_route(Some(id), MISTRAL_MODELS[0], &subset).is_ok());
+        }
+    }
+
+    #[test]
+    fn discovers_models_from_custom_http_endpoint() {
+        let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let handle = std::thread::spawn(move || {
+            if let Ok(req) = server.recv() {
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let body = r#"{"object":"list","data":[{"id":"Systran/faster-whisper-large-v3"},{"id":"my-stt"}]}"#;
+                let _ = req.respond(Response::from_string(body).with_header(header));
+            }
+        });
+
+        let providers = Providers::from_map(&env_map(&[(
+            "STT_ENDPOINT_SPARK_URL",
+            &format!("http://{addr}/v1"),
+        )]));
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+
+        let discovered = discover_custom_models(&agent, &providers);
+        assert_eq!(
+            discovered.get("spark").map(Vec::as_slice),
+            Some(
+                &[
+                    "Systran/faster-whisper-large-v3".to_string(),
+                    "my-stt".to_string()
+                ][..]
+            )
+        );
+        handle.join().unwrap();
     }
 }

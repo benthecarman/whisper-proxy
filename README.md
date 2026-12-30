@@ -1,22 +1,24 @@
 # whisper-proxy
 
-A lightweight, single-binary Rust HTTP router that exposes a unified OpenAI-compatible speech-to-text API in front of **Mistral**, **OpenAI**, **Groq**, **Deepgram**, **ElevenLabs**, and **xAI**.
+A lightweight, single-binary Rust HTTP router that exposes a unified OpenAI-compatible speech-to-text API in front of **Mistral**, **OpenAI**, **Groq**, **Deepgram**, **ElevenLabs**, **xAI**, **local STT servers**, and **arbitrary OpenAI-compatible endpoints**.
 
-Built to plug hosted speech-to-text providers — including ones that do not speak OpenAI's multipart `/v1/audio/transcriptions` wire format — into any OpenAI STT client (such as [Paseo](https://github.com/getpaseo/paseo)) with minimal memory overhead (~2 MB RSS), `/v1/models` discovery, custom vocabulary biasing, and local silence short-circuiting.
+Built to plug hosted, local, and self-hosted speech-to-text backends — including ones that do not speak OpenAI's multipart `/v1/audio/transcriptions` wire format — into any OpenAI STT client (such as [Paseo](https://github.com/getpaseo/paseo)) with minimal memory overhead (~2 MB RSS), `/v1/models` discovery, custom vocabulary biasing, and local silence short-circuiting.
 
 ## Features
 
 - **Unified OpenAI-compatible API**: Implements `POST /v1/audio/transcriptions`, `GET /v1/models`, and `GET /v1/health`.
-- **Six hosted STT providers behind one endpoint**:
+- **Six built-in providers plus local and arbitrary endpoints**:
   - **Mistral**: `voxtral-*` → `POST /v1/audio/transcriptions` with `context_bias`
   - **OpenAI**: `gpt-transcribe*`, `gpt-4o-transcribe*`, `gpt-4o-mini-transcribe*` → `POST /v1/audio/transcriptions` with `prompt`
   - **Groq**: `whisper-large-*` → `POST /openai/v1/audio/transcriptions` with `prompt`
   - **Deepgram**: `nova-*` → `POST /v1/listen` (raw audio body, `Token` auth, `smart_format=true`, `keyterm` on `nova-3`)
   - **ElevenLabs**: `scribe_*` → `POST /v1/speech-to-text` (`xi-api-key` auth, `model_id`, `keyterms` on `scribe_v2`)
   - **xAI**: `grok-*` → `POST /v1/stt` with `keyterm`
-- **Explicit provider prefixes**: Use `<provider>/<model>` (for example `openai/whisper-1` or `deepgram/nova-3-medical`) to route any custom or new model ID directly.
+  - **Local (`LOCAL_STT_URL`)**: forwards to any local STT server (`speaches`, `faster-whisper-server`, `whisper.cpp` `whisper-server`, `mlx-audio`, `vLLM`) with automatic `/v1/models` discovery
+  - **Arbitrary named endpoints (`STT_ENDPOINT_<NAME>_URL`)**: add as many custom OpenAI-compatible upstreams as you want (Fireworks, Together, DeepInfra, a LAN/tailnet GPU box, LiteLLM, etc.) with optional auth, explicit model lists, and live `/v1/models` discovery
+- **Explicit provider prefixes**: Use `<provider>/<model>` (for example `openai/whisper-1`, `local/whisper-large-v3-turbo`, or `fireworks/whisper-v3-turbo`) to route any model ID directly.
 - **Fallback default**: Omitted model names or generic placeholders like `whisper-1` route to `DEFAULT_STT_MODEL`.
-- **Model discovery (`/v1/models`)**: Advertises only the models whose upstream API key is configured.
+- **Model discovery (`/v1/models`)**: Advertises only configured providers' models, plus explicit and live-discovered models from `LOCAL_STT_URL` and every `STT_ENDPOINT_<NAME>_URL`.
 - **Custom vocabulary biasing**: Loads up to 100 domain terms from `STT_VOCABULARY_FILE` and/or `STT_VOCABULARY` and translates them into each provider's native biasing parameter (`context_bias`, `prompt`, `keyterm`, `keyterms`).
 - **Silence short-circuit**: Detects silent PCM16 WAV clips locally before calling upstream so vocabulary biasing terms cannot be hallucinated on silent recordings.
 - **Tiny footprint**: Pure Rust (`tiny_http` + `ureq` with `rustls`), no async runtime, ~2 MB RSS.
@@ -31,8 +33,10 @@ Built to plug hosted speech-to-text providers — including ones that do not spe
 | Deepgram | `nova-3`, `nova-2` | `nova-*`, `deepgram/*` | `DEEPGRAM_API_KEY` | `keyterm` (`nova-3`) |
 | ElevenLabs | `scribe_v2`, `scribe_v1` | `scribe_*`, `scribe-*`, `elevenlabs/*` | `ELEVENLABS_API_KEY` | `keyterms` (`scribe_v2`+) |
 | xAI | `grok-voice-transcribe-2.0` | `grok-*`, `xai/*` | `XAI_API_KEY` | `keyterm` |
+| Local | `LOCAL_STT_MODELS` + discovered `/v1/models` | `LOCAL_STT_MODELS`, `local/*`, `parakeet-*`, `ggml-*`, `faster-whisper*`, `distil-whisper*`, `Systran/*`, `mlx-community/*` | `LOCAL_STT_URL` | `prompt` |
+| Arbitrary (`<name>`) | `STT_ENDPOINT_<NAME>_MODELS` + discovered `/v1/models` | `STT_ENDPOINT_<NAME>_MODELS`, `<name>/*` | `STT_ENDPOINT_<NAME>_URL` | `prompt` |
 
-Configure any subset of provider keys; only configured providers are advertised by `GET /v1/models`.
+Configure any subset of providers; only configured providers are advertised by `GET /v1/models`.
 
 ## Configuration
 
@@ -44,6 +48,12 @@ Configure any subset of provider keys; only configured providers are advertised 
 | `DEEPGRAM_API_KEY` | — | Enables Deepgram Nova models |
 | `ELEVENLABS_API_KEY` | — | Enables ElevenLabs Scribe models |
 | `XAI_API_KEY` | — | Enables xAI Grok STT models |
+| `LOCAL_STT_URL` | — | Local STT server URL: `/v1` base URL (auto-discovers `/v1/models`), full `/audio/transcriptions` URL, or custom path like `whisper.cpp`'s `http://127.0.0.1:8080/inference` |
+| `LOCAL_STT_API_KEY` | — | Optional Bearer token for `LOCAL_STT_URL` |
+| `LOCAL_STT_MODELS` | — | Optional comma-separated list of model IDs to advertise and route directly to `LOCAL_STT_URL` |
+| `STT_ENDPOINT_<NAME>_URL` | — | Registers an arbitrary OpenAI-compatible STT endpoint named `<name>` (lowercased with `_` → `-`, e.g. `STT_ENDPOINT_DGX_SPARK_URL` → `dgx-spark/*`) |
+| `STT_ENDPOINT_<NAME>_API_KEY` | — | Optional Bearer token for `STT_ENDPOINT_<NAME>_URL` |
+| `STT_ENDPOINT_<NAME>_MODELS` | — | Optional comma-separated list of model IDs to advertise and route directly to `STT_ENDPOINT_<NAME>_URL` |
 | `DEFAULT_STT_MODEL` | First configured provider's default | Model used when the client omits `model` or sends an unknown name like `whisper-1` |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `18002` | Bind port |
@@ -58,13 +68,28 @@ Configure any subset of provider keys; only configured providers are advertised 
 
 ## Quick start
 
-### Cargo
+### Mixed hosted + local + custom endpoints
 
 ```bash
 MISTRAL_API_KEY=your-mistral-key \
 OPENAI_API_KEY=your-openai-key \
-DEEPGRAM_API_KEY=your-deepgram-key \
+LOCAL_STT_URL=http://127.0.0.1:8000/v1 \
+STT_ENDPOINT_FIREWORKS_URL=https://audio-turbo.us-virginia-1.direct.fireworks.ai/v1 \
+STT_ENDPOINT_FIREWORKS_API_KEY=your-fireworks-key \
+STT_ENDPOINT_FIREWORKS_MODELS=whisper-v3-turbo \
 STT_VOCABULARY="NixOS,Tailscale,Hugging Face,vLLM" \
+cargo run --release
+```
+
+### Local-only (`speaches`, `mlx-audio`, `vLLM`, or `whisper.cpp`)
+
+```bash
+# OpenAI-compatible local server (auto-discovers models from /v1/models):
+LOCAL_STT_URL=http://127.0.0.1:8000/v1 cargo run --release
+
+# whisper.cpp whisper-server (/inference endpoint):
+LOCAL_STT_URL=http://127.0.0.1:8080/inference \
+LOCAL_STT_MODELS=ggml-large-v3-turbo \
 cargo run --release
 ```
 
@@ -89,10 +114,8 @@ curl http://127.0.0.1:18002/v1/models
     { "id": "voxtral-small-transcribe-3-1", "object": "model", "owned_by": "mistral" },
     { "id": "voxtral-mini-transcribe-3-1", "object": "model", "owned_by": "mistral" },
     { "id": "gpt-transcribe", "object": "model", "owned_by": "openai" },
-    { "id": "gpt-4o-transcribe", "object": "model", "owned_by": "openai" },
-    { "id": "gpt-4o-mini-transcribe", "object": "model", "owned_by": "openai" },
-    { "id": "nova-3", "object": "model", "owned_by": "deepgram" },
-    { "id": "nova-2", "object": "model", "owned_by": "deepgram" }
+    { "id": "Systran/faster-whisper-large-v3", "object": "model", "owned_by": "local" },
+    { "id": "whisper-v3-turbo", "object": "model", "owned_by": "fireworks" }
   ]
 }
 ```
@@ -102,7 +125,7 @@ curl http://127.0.0.1:18002/v1/models
 ```bash
 curl -X POST http://127.0.0.1:18002/v1/audio/transcriptions \
   -F file=@clip.wav \
-  -F model=nova-3 \
+  -F model=fireworks/whisper-v3-turbo \
   -F language=en
 ```
 
