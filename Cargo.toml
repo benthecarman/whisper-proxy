@@ -2,11 +2,11 @@
 name = "whisper-proxy"
 version = "0.1.0"
 edition = "2024"
-description = "Tiny OpenAI-compatible speech-to-text router for Mistral Voxtral and xAI Grok STT"
+description = "Tiny OpenAI-compatible speech-to-text router for Mistral, OpenAI, Groq, Deepgram, ElevenLabs, and xAI"
 license = "MIT"
 repository = "https://github.com/benthecarman/whisper-proxy"
 readme = "README.md"
-keywords = ["whisper", "stt", "openai", "mistral", "xai"]
+keywords = ["whisper", "stt", "openai", "deepgram", "mistral"]
 categories = ["web-programming::http-server", "multimedia::audio"]
 
 [dependencies]

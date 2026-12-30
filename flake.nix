@@ -1,5 +1,5 @@
 {
-  description = "Tiny OpenAI-compatible speech-to-text router for Mistral Voxtral and xAI Grok STT";
+  description = "Tiny OpenAI-compatible speech-to-text router for Mistral, OpenAI, Groq, Deepgram, ElevenLabs, and xAI";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

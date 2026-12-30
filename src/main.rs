@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,24 +12,65 @@ const MAX_VOCABULARY_TERMS: usize = 100;
 const SILENCE_PEAK_THRESHOLD: i32 = 128;
 
 const DEFAULT_MISTRAL_URL: &str = "https://api.mistral.ai/v1/audio/transcriptions";
+const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+const DEFAULT_GROQ_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+const DEFAULT_DEEPGRAM_URL: &str = "https://api.deepgram.com/v1/listen";
+const DEFAULT_ELEVENLABS_URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
 const DEFAULT_XAI_URL: &str = "https://api.x.ai/v1/stt";
 
 const MISTRAL_MODELS: &[&str] = &[
     "voxtral-small-transcribe-3-1",
     "voxtral-mini-transcribe-3-1",
 ];
+const OPENAI_MODELS: &[&str] = &[
+    "gpt-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+];
+const GROQ_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
+const DEEPGRAM_MODELS: &[&str] = &["nova-3", "nova-2"];
+const ELEVENLABS_MODELS: &[&str] = &["scribe_v2", "scribe_v1"];
 const XAI_MODELS: &[&str] = &["grok-voice-transcribe-2.0"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     Mistral,
+    OpenAi,
+    Groq,
+    Deepgram,
+    ElevenLabs,
     Xai,
 }
 
 impl Provider {
+    const ALL: &[Provider] = &[
+        Provider::Mistral,
+        Provider::OpenAi,
+        Provider::Groq,
+        Provider::Deepgram,
+        Provider::ElevenLabs,
+        Provider::Xai,
+    ];
+
+    fn from_prefix(prefix: &str) -> Option<Self> {
+        match prefix.to_ascii_lowercase().as_str() {
+            "mistral" => Some(Provider::Mistral),
+            "openai" => Some(Provider::OpenAi),
+            "groq" => Some(Provider::Groq),
+            "deepgram" => Some(Provider::Deepgram),
+            "elevenlabs" => Some(Provider::ElevenLabs),
+            "xai" => Some(Provider::Xai),
+            _ => None,
+        }
+    }
+
     fn owned_by(self) -> &'static str {
         match self {
             Provider::Mistral => "mistral",
+            Provider::OpenAi => "openai",
+            Provider::Groq => "groq",
+            Provider::Deepgram => "deepgram",
+            Provider::ElevenLabs => "elevenlabs",
             Provider::Xai => "xai",
         }
     }
@@ -36,7 +78,22 @@ impl Provider {
     fn label(self) -> &'static str {
         match self {
             Provider::Mistral => "Mistral",
+            Provider::OpenAi => "OpenAI",
+            Provider::Groq => "Groq",
+            Provider::Deepgram => "Deepgram",
+            Provider::ElevenLabs => "ElevenLabs",
             Provider::Xai => "xAI",
+        }
+    }
+
+    fn models(self) -> &'static [&'static str] {
+        match self {
+            Provider::Mistral => MISTRAL_MODELS,
+            Provider::OpenAi => OPENAI_MODELS,
+            Provider::Groq => GROQ_MODELS,
+            Provider::Deepgram => DEEPGRAM_MODELS,
+            Provider::ElevenLabs => ELEVENLABS_MODELS,
+            Provider::Xai => XAI_MODELS,
         }
     }
 }
@@ -46,17 +103,55 @@ struct ProviderConfig {
     url: String,
 }
 
+#[derive(Default)]
 struct Providers {
     mistral: Option<ProviderConfig>,
+    openai: Option<ProviderConfig>,
+    groq: Option<ProviderConfig>,
+    deepgram: Option<ProviderConfig>,
+    elevenlabs: Option<ProviderConfig>,
     xai: Option<ProviderConfig>,
 }
 
 impl Providers {
+    fn from_env() -> Self {
+        let load = |key_var: &str, url_var: &str, default_url: &str| {
+            read_non_empty_env(key_var).map(|api_key| ProviderConfig {
+                api_key,
+                url: read_non_empty_env(url_var).unwrap_or_else(|| default_url.to_string()),
+            })
+        };
+        Self {
+            mistral: load("MISTRAL_API_KEY", "MISTRAL_STT_URL", DEFAULT_MISTRAL_URL),
+            openai: load("OPENAI_API_KEY", "OPENAI_STT_URL", DEFAULT_OPENAI_URL),
+            groq: load("GROQ_API_KEY", "GROQ_STT_URL", DEFAULT_GROQ_URL),
+            deepgram: load("DEEPGRAM_API_KEY", "DEEPGRAM_STT_URL", DEFAULT_DEEPGRAM_URL),
+            elevenlabs: load(
+                "ELEVENLABS_API_KEY",
+                "ELEVENLABS_STT_URL",
+                DEFAULT_ELEVENLABS_URL,
+            ),
+            xai: load("XAI_API_KEY", "XAI_STT_URL", DEFAULT_XAI_URL),
+        }
+    }
+
     fn get(&self, provider: Provider) -> Option<&ProviderConfig> {
         match provider {
             Provider::Mistral => self.mistral.as_ref(),
+            Provider::OpenAi => self.openai.as_ref(),
+            Provider::Groq => self.groq.as_ref(),
+            Provider::Deepgram => self.deepgram.as_ref(),
+            Provider::ElevenLabs => self.elevenlabs.as_ref(),
             Provider::Xai => self.xai.as_ref(),
         }
+    }
+
+    fn configured_providers(&self) -> Vec<Provider> {
+        Provider::ALL
+            .iter()
+            .copied()
+            .filter(|&p| self.get(p).is_some())
+            .collect()
     }
 }
 
@@ -69,14 +164,48 @@ struct Config {
 }
 
 #[derive(Deserialize)]
-struct UpstreamResponse {
+struct StandardUpstreamResponse {
     #[serde(default)]
     text: String,
     #[serde(default)]
     language: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize)]
+struct ElevenLabsUpstreamResponse {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    language_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeepgramUpstreamResponse {
+    #[serde(default)]
+    results: DeepgramResults,
+}
+
+#[derive(Default, Deserialize)]
+struct DeepgramResults {
+    #[serde(default)]
+    channels: Vec<DeepgramChannel>,
+}
+
+#[derive(Default, Deserialize)]
+struct DeepgramChannel {
+    #[serde(default)]
+    alternatives: Vec<DeepgramAlternative>,
+    #[serde(default)]
+    detected_language: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct DeepgramAlternative {
+    #[serde(default)]
+    transcript: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct TranscriptionResponse {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +246,7 @@ struct IncomingForm {
     file: Option<UploadedFile>,
     model: Option<String>,
     language: Option<String>,
+    prompt: Option<String>,
     response_format: Option<String>,
 }
 
@@ -157,30 +287,18 @@ fn parse_vocabulary(file_contents: Option<&str>, env_csv: Option<&str>) -> Vec<S
 }
 
 fn main() {
-    let providers = Providers {
-        mistral: read_non_empty_env("MISTRAL_API_KEY").map(|api_key| ProviderConfig {
-            api_key,
-            url: read_non_empty_env("MISTRAL_STT_URL")
-                .unwrap_or_else(|| DEFAULT_MISTRAL_URL.to_string()),
-        }),
-        xai: read_non_empty_env("XAI_API_KEY").map(|api_key| ProviderConfig {
-            api_key,
-            url: read_non_empty_env("XAI_STT_URL").unwrap_or_else(|| DEFAULT_XAI_URL.to_string()),
-        }),
-    };
+    let providers = Providers::from_env();
+    let configured = providers.configured_providers();
 
-    if providers.mistral.is_none() && providers.xai.is_none() {
-        eprintln!("No STT provider keys configured (set MISTRAL_API_KEY and/or XAI_API_KEY)");
+    if configured.is_empty() {
+        eprintln!(
+            "No STT provider keys configured (set one or more of MISTRAL_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, DEEPGRAM_API_KEY, ELEVENLABS_API_KEY, XAI_API_KEY)"
+        );
         std::process::exit(1);
     }
 
-    let default_model = read_non_empty_env("DEFAULT_STT_MODEL").unwrap_or_else(|| {
-        if providers.mistral.is_some() {
-            MISTRAL_MODELS[0].to_string()
-        } else {
-            XAI_MODELS[0].to_string()
-        }
-    });
+    let default_model =
+        read_non_empty_env("DEFAULT_STT_MODEL").unwrap_or_else(|| configured[0].models()[0].into());
 
     if let Err(err) = resolve_route(Some(&default_model), &default_model, &providers) {
         eprintln!("Invalid DEFAULT_STT_MODEL ({default_model}): {err}");
@@ -206,6 +324,7 @@ fn main() {
         .into();
 
     let listen = format!("{host}:{port}");
+    let provider_names: Vec<&str> = configured.iter().map(|p| p.owned_by()).collect();
     let config = Config {
         listen: listen.clone(),
         default_model,
@@ -219,11 +338,10 @@ fn main() {
         std::process::exit(1);
     });
     eprintln!(
-        "whisper-proxy listening on http://{} (default: {}, mistral: {}, xai: {}, vocabulary: {} terms)",
+        "whisper-proxy listening on http://{} (default: {}, providers: [{}], vocabulary: {} terms)",
         config.listen,
         config.default_model,
-        config.providers.mistral.is_some(),
-        config.providers.xai.is_some(),
+        provider_names.join(", "),
         config.vocabulary.len(),
     );
 
@@ -232,11 +350,37 @@ fn main() {
     }
 }
 
-fn provider_for_model(model: &str) -> Option<Provider> {
-    if model.starts_with("voxtral-") {
-        Some(Provider::Mistral)
-    } else if model.starts_with("grok-") {
-        Some(Provider::Xai)
+/// Maps a model ID (or explicit `<provider>/<model>` pair) to its upstream provider
+/// and upstream model name. Generic placeholders such as `whisper-1` return `None`
+/// so callers fall back to `DEFAULT_STT_MODEL`.
+fn parse_provider_and_model(raw: &str) -> Option<(Provider, &str)> {
+    if let Some((prefix, rest)) = raw.split_once('/') {
+        let model = rest.trim();
+        if !model.is_empty()
+            && let Some(provider) = Provider::from_prefix(prefix.trim())
+        {
+            return Some((provider, model));
+        }
+    }
+
+    if raw.starts_with("voxtral-") {
+        Some((Provider::Mistral, raw))
+    } else if raw == "gpt-transcribe"
+        || raw.starts_with("gpt-transcribe-")
+        || raw == "gpt-4o-transcribe"
+        || raw.starts_with("gpt-4o-transcribe-")
+        || raw == "gpt-4o-mini-transcribe"
+        || raw.starts_with("gpt-4o-mini-transcribe-")
+    {
+        Some((Provider::OpenAi, raw))
+    } else if raw.starts_with("whisper-large-") {
+        Some((Provider::Groq, raw))
+    } else if raw.starts_with("nova-") {
+        Some((Provider::Deepgram, raw))
+    } else if raw.starts_with("scribe_") || raw.starts_with("scribe-") {
+        Some((Provider::ElevenLabs, raw))
+    } else if raw.starts_with("grok-") {
+        Some((Provider::Xai, raw))
     } else {
         None
     }
@@ -248,13 +392,10 @@ fn resolve_route<'a>(
     providers: &Providers,
 ) -> Result<(Provider, &'a str), String> {
     let trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
-    let (provider, model) = match trimmed.and_then(|m| provider_for_model(m).map(|p| (p, m))) {
+    let (provider, model) = match trimmed.and_then(parse_provider_and_model) {
         Some(pair) => pair,
-        None => {
-            let p = provider_for_model(default_model)
-                .ok_or_else(|| format!("Unsupported default model: {default_model}"))?;
-            (p, default_model)
-        }
+        None => parse_provider_and_model(default_model)
+            .ok_or_else(|| format!("Unsupported default model: {default_model}"))?,
     };
 
     if providers.get(provider).is_none() {
@@ -293,19 +434,16 @@ fn models_list_json(default_model: &str, providers: &Providers) -> String {
         }
     };
 
-    if let Some(p) = provider_for_model(default_model)
-        && providers.get(p).is_some()
+    if let Some((provider, _)) = parse_provider_and_model(default_model)
+        && providers.get(provider).is_some()
     {
-        push_unique(default_model, p);
+        push_unique(default_model, provider);
     }
-    if providers.mistral.is_some() {
-        for &m in MISTRAL_MODELS {
-            push_unique(m, Provider::Mistral);
-        }
-    }
-    if providers.xai.is_some() {
-        for &m in XAI_MODELS {
-            push_unique(m, Provider::Xai);
+    for &provider in Provider::ALL {
+        if providers.get(provider).is_some() {
+            for &model in provider.models() {
+                push_unique(model, provider);
+            }
         }
     }
 
@@ -385,26 +523,22 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         .get(provider)
         .expect("checked by resolve_route");
     let language = normalize_language(form.language.as_deref());
+    let prompt = form
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let out_boundary = make_boundary();
-    let out_body = build_upstream_multipart(
+    let upstream_res = send_upstream_request(
+        &cfg.agent,
         provider,
-        &out_boundary,
+        provider_cfg,
         model,
         language.as_deref(),
+        prompt,
         &cfg.vocabulary,
         &file,
     );
-
-    let upstream_res = cfg
-        .agent
-        .post(&provider_cfg.url)
-        .header("Authorization", &format!("Bearer {}", provider_cfg.api_key))
-        .header(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={out_boundary}"),
-        )
-        .send(&out_body[..]);
 
     let mut upstream_res = match upstream_res {
         Ok(res) => res,
@@ -433,8 +567,8 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         return;
     }
 
-    let parsed: UpstreamResponse = match serde_json::from_str(&upstream_text) {
-        Ok(parsed) => parsed,
+    let out = match parse_upstream_response(provider, &upstream_text) {
+        Ok(out) => out,
         Err(err) => {
             eprintln!("Failed parsing {} STT JSON: {err}", provider.label());
             respond_error(req, 502, "Invalid JSON from upstream STT");
@@ -443,16 +577,144 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
     };
 
     if response_format == "text" {
-        respond_text(req, &parsed.text);
+        respond_text(req, &out.text);
         return;
     }
 
-    let out = TranscriptionResponse {
-        text: parsed.text,
-        language: parsed.language.filter(|s| !s.is_empty()),
-    };
     let json = serde_json::to_string(&out).unwrap_or_else(|_| r#"{"text":""}"#.to_string());
     respond_json(req, 200, &json);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_upstream_request(
+    agent: &ureq::Agent,
+    provider: Provider,
+    provider_cfg: &ProviderConfig,
+    model: &str,
+    language: Option<&str>,
+    prompt: Option<&str>,
+    vocabulary: &[String],
+    file: &UploadedFile,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    if provider == Provider::Deepgram {
+        let url = build_deepgram_url(&provider_cfg.url, model, language, vocabulary);
+        return agent
+            .post(&url)
+            .header("Authorization", &format!("Token {}", provider_cfg.api_key))
+            .header("Content-Type", &sanitize_header_value(&file.content_type))
+            .send(&file.data[..]);
+    }
+
+    let out_boundary = make_boundary();
+    let out_body = build_upstream_multipart(
+        provider,
+        &out_boundary,
+        model,
+        language,
+        prompt,
+        vocabulary,
+        file,
+    );
+
+    let req = agent.post(&provider_cfg.url).header(
+        "Content-Type",
+        &format!("multipart/form-data; boundary={out_boundary}"),
+    );
+    let req = match provider {
+        Provider::ElevenLabs => req.header("xi-api-key", &provider_cfg.api_key),
+        _ => req.header("Authorization", &format!("Bearer {}", provider_cfg.api_key)),
+    };
+    req.send(&out_body[..])
+}
+
+fn parse_upstream_response(
+    provider: Provider,
+    body: &str,
+) -> Result<TranscriptionResponse, serde_json::Error> {
+    match provider {
+        Provider::Deepgram => {
+            let parsed: DeepgramUpstreamResponse = serde_json::from_str(body)?;
+            let channel = parsed.results.channels.into_iter().next();
+            let (text, language) = match channel {
+                Some(ch) => {
+                    let transcript = ch
+                        .alternatives
+                        .into_iter()
+                        .next()
+                        .map(|a| a.transcript)
+                        .unwrap_or_default();
+                    (transcript, ch.detected_language.filter(|s| !s.is_empty()))
+                }
+                None => (String::new(), None),
+            };
+            Ok(TranscriptionResponse { text, language })
+        }
+        Provider::ElevenLabs => {
+            let parsed: ElevenLabsUpstreamResponse = serde_json::from_str(body)?;
+            Ok(TranscriptionResponse {
+                text: parsed.text,
+                language: parsed.language_code.filter(|s| !s.is_empty()),
+            })
+        }
+        Provider::Mistral | Provider::OpenAi | Provider::Groq | Provider::Xai => {
+            let parsed: StandardUpstreamResponse = serde_json::from_str(body)?;
+            Ok(TranscriptionResponse {
+                text: parsed.text,
+                language: parsed.language.filter(|s| !s.is_empty()),
+            })
+        }
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn build_deepgram_url(
+    base_url: &str,
+    model: &str,
+    language: Option<&str>,
+    vocabulary: &[String],
+) -> String {
+    let mut url = base_url.to_string();
+    let mut sep = if url.contains('?') { '&' } else { '?' };
+    let mut push_param = |key: &str, value: &str| {
+        url.push(sep);
+        sep = '&';
+        url.push_str(key);
+        url.push('=');
+        url.push_str(&percent_encode(value));
+    };
+
+    push_param("model", model);
+    push_param("smart_format", "true");
+    if let Some(lang) = language {
+        push_param("language", lang);
+    }
+    if model.starts_with("nova-3") {
+        for term in vocabulary {
+            push_param("keyterm", term);
+        }
+    }
+    url
+}
+
+fn combine_prompt(client_prompt: Option<&str>, vocabulary: &[String]) -> Option<String> {
+    let vocab_joined = (!vocabulary.is_empty()).then(|| vocabulary.join(", "));
+    match (client_prompt, vocab_joined) {
+        (Some(p), Some(v)) => Some(format!("{p}, {v}")),
+        (Some(p), None) => Some(p.to_string()),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
 }
 
 fn respond_text(req: Request, body: &str) {
@@ -639,6 +901,9 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Result<IncomingForm, &'static
             Some("language") => {
                 form.language = Some(String::from_utf8_lossy(content).into_owned());
             }
+            Some("prompt") => {
+                form.prompt = Some(String::from_utf8_lossy(content).into_owned());
+            }
             Some("response_format") => {
                 form.response_format = Some(String::from_utf8_lossy(content).into_owned());
             }
@@ -678,14 +943,15 @@ fn build_upstream_multipart(
     boundary: &str,
     model: &str,
     language: Option<&str>,
+    prompt: Option<&str>,
     vocabulary: &[String],
     file: &UploadedFile,
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(file.data.len() + 4096);
-    append_text_field(&mut buf, boundary, "model", model);
 
     match provider {
         Provider::Mistral => {
+            append_text_field(&mut buf, boundary, "model", model);
             if let Some(lang) = language {
                 append_text_field(&mut buf, boundary, "language", lang);
             }
@@ -693,7 +959,28 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "context_bias", term);
             }
         }
+        Provider::OpenAi | Provider::Groq => {
+            append_text_field(&mut buf, boundary, "model", model);
+            if let Some(lang) = language {
+                append_text_field(&mut buf, boundary, "language", lang);
+            }
+            if let Some(combined) = combine_prompt(prompt, vocabulary) {
+                append_text_field(&mut buf, boundary, "prompt", &combined);
+            }
+        }
+        Provider::ElevenLabs => {
+            append_text_field(&mut buf, boundary, "model_id", model);
+            if let Some(lang) = language {
+                append_text_field(&mut buf, boundary, "language_code", lang);
+            }
+            if model != "scribe_v1" {
+                for term in vocabulary {
+                    append_text_field(&mut buf, boundary, "keyterms", term);
+                }
+            }
+        }
         Provider::Xai => {
+            append_text_field(&mut buf, boundary, "model", model);
             // xAI requires language when format=true.
             append_text_field(&mut buf, boundary, "format", "true");
             append_text_field(&mut buf, boundary, "language", language.unwrap_or("en"));
@@ -701,6 +988,7 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "keyterm", term);
             }
         }
+        Provider::Deepgram => unreachable!("Deepgram sends raw audio body"),
     }
 
     let safe_name = sanitize_header_value(&file.filename);
@@ -723,16 +1011,20 @@ fn build_upstream_multipart(
 mod tests {
     use super::*;
 
-    fn both_providers() -> Providers {
+    fn all_providers() -> Providers {
+        let cfg = |url: &str| {
+            Some(ProviderConfig {
+                api_key: "test-key".into(),
+                url: url.into(),
+            })
+        };
         Providers {
-            mistral: Some(ProviderConfig {
-                api_key: "m".into(),
-                url: DEFAULT_MISTRAL_URL.into(),
-            }),
-            xai: Some(ProviderConfig {
-                api_key: "x".into(),
-                url: DEFAULT_XAI_URL.into(),
-            }),
+            mistral: cfg(DEFAULT_MISTRAL_URL),
+            openai: cfg(DEFAULT_OPENAI_URL),
+            groq: cfg(DEFAULT_GROQ_URL),
+            deepgram: cfg(DEFAULT_DEEPGRAM_URL),
+            elevenlabs: cfg(DEFAULT_ELEVENLABS_URL),
+            xai: cfg(DEFAULT_XAI_URL),
         }
     }
 
@@ -759,17 +1051,44 @@ mod tests {
     }
 
     #[test]
-    fn routes_models_across_providers() {
-        let p = both_providers();
+    fn routes_models_across_all_providers_and_explicit_prefixes() {
+        let p = all_providers();
         let def = MISTRAL_MODELS[0];
+
         assert_eq!(
             resolve_route(Some("voxtral-mini-transcribe-3-1"), def, &p).unwrap(),
             (Provider::Mistral, "voxtral-mini-transcribe-3-1")
         );
         assert_eq!(
+            resolve_route(Some("gpt-transcribe"), def, &p).unwrap(),
+            (Provider::OpenAi, "gpt-transcribe")
+        );
+        assert_eq!(
+            resolve_route(Some("gpt-4o-mini-transcribe"), def, &p).unwrap(),
+            (Provider::OpenAi, "gpt-4o-mini-transcribe")
+        );
+        assert_eq!(
+            resolve_route(Some("whisper-large-v3-turbo"), def, &p).unwrap(),
+            (Provider::Groq, "whisper-large-v3-turbo")
+        );
+        assert_eq!(
+            resolve_route(Some("nova-3"), def, &p).unwrap(),
+            (Provider::Deepgram, "nova-3")
+        );
+        assert_eq!(
+            resolve_route(Some("scribe_v2"), def, &p).unwrap(),
+            (Provider::ElevenLabs, "scribe_v2")
+        );
+        assert_eq!(
             resolve_route(Some("grok-voice-transcribe-2.0"), def, &p).unwrap(),
             (Provider::Xai, "grok-voice-transcribe-2.0")
         );
+        // Explicit provider prefix overrides generic names like whisper-1.
+        assert_eq!(
+            resolve_route(Some("openai/whisper-1"), def, &p).unwrap(),
+            (Provider::OpenAi, "whisper-1")
+        );
+        // Unprefixed whisper-1 and omitted model fall back to DEFAULT_STT_MODEL.
         assert_eq!(
             resolve_route(Some("whisper-1"), def, &p).unwrap(),
             (Provider::Mistral, def)
@@ -781,9 +1100,97 @@ mod tests {
 
         let mistral_only = Providers {
             mistral: p.mistral,
-            xai: None,
+            ..Providers::default()
         };
-        assert!(resolve_route(Some("grok-voice-transcribe-2.0"), def, &mistral_only).is_err());
+        assert!(resolve_route(Some("gpt-transcribe"), def, &mistral_only).is_err());
+        assert!(resolve_route(Some("nova-3"), def, &mistral_only).is_err());
+    }
+
+    #[test]
+    fn builds_deepgram_url_and_parses_response() {
+        let vocab = vec!["Hugging Face".to_string(), "vLLM".to_string()];
+        assert_eq!(
+            build_deepgram_url(DEFAULT_DEEPGRAM_URL, "nova-3", Some("en"), &vocab),
+            "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&language=en&keyterm=Hugging%20Face&keyterm=vLLM"
+        );
+        // nova-2 does not support keyterm.
+        assert_eq!(
+            build_deepgram_url(DEFAULT_DEEPGRAM_URL, "nova-2", None, &vocab),
+            "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true"
+        );
+
+        let body = r#"{"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"hello world"}]}]}}"#;
+        assert_eq!(
+            parse_upstream_response(Provider::Deepgram, body).unwrap(),
+            TranscriptionResponse {
+                text: "hello world".into(),
+                language: Some("en".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn builds_elevenlabs_and_openai_multipart_and_parses_response() {
+        let file = UploadedFile {
+            filename: "clip.wav".into(),
+            content_type: "audio/wav".into(),
+            data: b"WAVDATA".to_vec(),
+        };
+        let vocab = vec!["NixOS".to_string(), "Hugging Face".to_string()];
+
+        let el_body = String::from_utf8(build_upstream_multipart(
+            Provider::ElevenLabs,
+            "b1",
+            "scribe_v2",
+            Some("en"),
+            None,
+            &vocab,
+            &file,
+        ))
+        .unwrap();
+        assert!(el_body.contains("name=\"model_id\"\r\n\r\nscribe_v2"));
+        assert!(el_body.contains("name=\"language_code\"\r\n\r\nen"));
+        assert!(el_body.contains("name=\"keyterms\"\r\n\r\nNixOS"));
+        assert!(el_body.contains("name=\"keyterms\"\r\n\r\nHugging Face"));
+
+        let el_v1_body = String::from_utf8(build_upstream_multipart(
+            Provider::ElevenLabs,
+            "b1",
+            "scribe_v1",
+            None,
+            None,
+            &vocab,
+            &file,
+        ))
+        .unwrap();
+        assert!(!el_v1_body.contains("name=\"keyterms\""));
+
+        assert_eq!(
+            parse_upstream_response(
+                Provider::ElevenLabs,
+                r#"{"text":"hi there","language_code":"en"}"#
+            )
+            .unwrap(),
+            TranscriptionResponse {
+                text: "hi there".into(),
+                language: Some("en".into()),
+            }
+        );
+
+        let openai_body = String::from_utf8(build_upstream_multipart(
+            Provider::OpenAi,
+            "b1",
+            "gpt-transcribe",
+            Some("en"),
+            Some("Technical context"),
+            &vocab,
+            &file,
+        ))
+        .unwrap();
+        assert!(openai_body.contains("name=\"model\"\r\n\r\ngpt-transcribe"));
+        assert!(
+            openai_body.contains("name=\"prompt\"\r\n\r\nTechnical context, NixOS, Hugging Face")
+        );
     }
 
     #[test]
@@ -828,6 +1235,9 @@ mod tests {
             "Content-Disposition: form-data; name=\"language\"\r\n\r\n",
             "en\r\n",
             "--b123\r\n",
+            "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n",
+            "custom prompt\r\n",
+            "--b123\r\n",
             "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n",
             "Content-Type: audio/wav\r\n\r\n",
             "RIFF\x00\x01\x02WAVE\r\n",
@@ -838,6 +1248,7 @@ mod tests {
         let form = parse_multipart(body, "b123").expect("valid multipart");
         assert_eq!(form.model.as_deref(), Some("voxtral-small-transcribe-3-1"));
         assert_eq!(form.language.as_deref(), Some("en"));
+        assert_eq!(form.prompt.as_deref(), Some("custom prompt"));
         let file = form.file.expect("file present");
         assert_eq!(file.filename, "clip.wav");
         assert_eq!(file.content_type, "audio/wav");
@@ -862,9 +1273,14 @@ mod tests {
 
     #[test]
     fn lists_only_configured_provider_models() {
+        let subset = Providers {
+            mistral: all_providers().mistral,
+            openai: all_providers().openai,
+            deepgram: all_providers().deepgram,
+            ..Providers::default()
+        };
         let parsed: serde_json::Value =
-            serde_json::from_str(&models_list_json(MISTRAL_MODELS[0], &both_providers()))
-                .expect("valid json");
+            serde_json::from_str(&models_list_json("gpt-transcribe", &subset)).expect("valid json");
         assert_eq!(parsed["object"], "list");
         let ids: Vec<&str> = parsed["data"]
             .as_array()
@@ -875,9 +1291,13 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gpt-transcribe",
                 "voxtral-small-transcribe-3-1",
                 "voxtral-mini-transcribe-3-1",
-                "grok-voice-transcribe-2.0",
+                "gpt-4o-transcribe",
+                "gpt-4o-mini-transcribe",
+                "nova-3",
+                "nova-2",
             ]
         );
     }

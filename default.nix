@@ -23,7 +23,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   meta = {
-    description = "OpenAI-compatible speech-to-text router (Mistral Voxtral + xAI Grok)";
+    description = "OpenAI-compatible speech-to-text router (Mistral, OpenAI, Groq, Deepgram, ElevenLabs, xAI)";
     homepage = "https://github.com/benthecarman/whisper-proxy";
     license = lib.licenses.mit;
     mainProgram = "whisper-proxy";
