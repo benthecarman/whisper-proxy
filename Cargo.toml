@@ -10,10 +10,10 @@ keywords = ["whisper", "stt", "openai", "deepgram", "mistral"]
 categories = ["web-programming::http-server", "multimedia::audio"]
 
 [dependencies]
+bitreq = { version = "0.4", features = ["https-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny_http = "0.12"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
 [profile.release]
 lto = true

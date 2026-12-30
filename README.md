@@ -21,7 +21,7 @@ Built to plug hosted, local, and self-hosted speech-to-text backends — includi
 - **Model discovery (`/v1/models`)**: Advertises only configured providers' models, plus explicit and live-discovered models from `LOCAL_STT_URL` and every `STT_ENDPOINT_<NAME>_URL`.
 - **Custom vocabulary biasing**: Loads up to 100 domain terms from `STT_VOCABULARY_FILE` and/or `STT_VOCABULARY` and translates them into each provider's native biasing parameter (`context_bias`, `prompt`, `keyterm`, `keyterms`).
 - **Silence short-circuit**: Detects silent PCM16 WAV clips locally before calling upstream so vocabulary biasing terms cannot be hallucinated on silent recordings.
-- **Tiny footprint**: Pure Rust (`tiny_http` + `ureq` with `rustls`), no async runtime, ~2 MB RSS.
+- **Tiny footprint**: Pure Rust (`tiny_http` + `bitreq` with `rustls`), no async runtime, ~1–2 MB RSS.
 
 ## Supported providers and models
 

@@ -11,6 +11,8 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 const MAX_BODY_BYTES: usize = 30 * 1024 * 1024;
 const MAX_VOCABULARY_TERMS: usize = 100;
 const SILENCE_PEAK_THRESHOLD: i32 = 128;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 const DEFAULT_MISTRAL_URL: &str = "https://api.mistral.ai/v1/audio/transcriptions";
 const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
@@ -291,8 +293,6 @@ struct Config {
     default_model: String,
     providers: Providers,
     vocabulary: Vec<String>,
-    agent: ureq::Agent,
-    discovery_agent: ureq::Agent,
 }
 
 #[derive(Deserialize)]
@@ -497,25 +497,12 @@ fn main() {
     let vocab_env = read_non_empty_env("STT_VOCABULARY");
     let vocabulary = parse_vocabulary(vocab_file_contents.as_deref(), vocab_env.as_deref());
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let discovery_agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-
     let listen = format!("{host}:{port}");
     let config = Config {
         listen: listen.clone(),
         default_model,
         providers,
         vocabulary,
-        agent,
-        discovery_agent,
     };
 
     let server = Server::http(&config.listen).unwrap_or_else(|err| {
@@ -623,7 +610,7 @@ fn handle_request(req: Request, cfg: &Config) {
             respond_json(req, 200, r#"{"status":"ok"}"#);
         }
         (Method::Get, "/v1/models") => {
-            let discovered = discover_custom_models(&cfg.discovery_agent, &cfg.providers);
+            let discovered = discover_custom_models(&cfg.providers);
             let body = models_list_json(&cfg.default_model, &cfg.providers, &discovered);
             respond_json(req, 200, &body);
         }
@@ -632,25 +619,27 @@ fn handle_request(req: Request, cfg: &Config) {
     }
 }
 
-fn discover_endpoint_models(agent: &ureq::Agent, endpoint: &CustomEndpoint) -> Vec<String> {
+fn discover_endpoint_models(endpoint: &CustomEndpoint) -> Vec<String> {
     let Some(models_url) = endpoint.models_url.as_deref() else {
         return Vec::new();
     };
 
-    let req = agent.get(models_url).header("Accept", "application/json");
+    let req = bitreq::get(models_url)
+        .with_header("Accept", "application/json")
+        .with_timeout(DISCOVERY_TIMEOUT);
     let req = match endpoint.endpoint.api_key.as_deref() {
-        Some(key) => req.header("Authorization", &format!("Bearer {key}")),
+        Some(key) => req.with_header("Authorization", format!("Bearer {key}")),
         None => req,
     };
 
-    let mut res = match req.call() {
-        Ok(res) if (200..300).contains(&res.status().as_u16()) => res,
+    let res = match req.send() {
+        Ok(res) if (200..300).contains(&res.status_code) => res,
         _ => return Vec::new(),
     };
-    let Ok(text) = res.body_mut().read_to_string() else {
+    let Ok(text) = res.as_str() else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_str::<UpstreamModelsList>(&text) else {
+    let Ok(parsed) = serde_json::from_str::<UpstreamModelsList>(text) else {
         return Vec::new();
     };
 
@@ -664,13 +653,10 @@ fn discover_endpoint_models(agent: &ureq::Agent, endpoint: &CustomEndpoint) -> V
     ids
 }
 
-fn discover_custom_models(
-    agent: &ureq::Agent,
-    providers: &Providers,
-) -> BTreeMap<String, Vec<String>> {
+fn discover_custom_models(providers: &Providers) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (name, ep) in &providers.custom {
-        let ids = discover_endpoint_models(agent, ep);
+        let ids = discover_endpoint_models(ep);
         if !ids.is_empty() {
             out.insert(name.clone(), ids);
         }
@@ -814,7 +800,6 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         .filter(|s| !s.is_empty());
 
     let upstream_res = send_upstream_request(
-        &cfg.agent,
         &target,
         provider_cfg,
         model,
@@ -824,7 +809,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         &file,
     );
 
-    let mut upstream_res = match upstream_res {
+    let upstream_res = match upstream_res {
         Ok(res) => res,
         Err(err) => {
             eprintln!("{} STT request failed: {err}", target.label());
@@ -833,8 +818,8 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         }
     };
 
-    let status = upstream_res.status().as_u16();
-    let upstream_text = match upstream_res.body_mut().read_to_string() {
+    let status = u16::try_from(upstream_res.status_code).unwrap_or(502);
+    let upstream_text = match upstream_res.as_str() {
         Ok(text) => text,
         Err(err) => {
             eprintln!("Failed reading {} STT response: {err}", target.label());
@@ -851,7 +836,7 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         return;
     }
 
-    let out = match parse_upstream_response(&target, &upstream_text) {
+    let out = match parse_upstream_response(&target, upstream_text) {
         Ok(out) => out,
         Err(err) => {
             eprintln!("Failed parsing {} STT JSON: {err}", target.label());
@@ -871,7 +856,6 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
 
 #[allow(clippy::too_many_arguments)]
 fn send_upstream_request(
-    agent: &ureq::Agent,
     target: &RouteTarget,
     provider_cfg: &ProviderConfig,
     model: &str,
@@ -879,17 +863,18 @@ fn send_upstream_request(
     prompt: Option<&str>,
     vocabulary: &[String],
     file: &UploadedFile,
-) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+) -> Result<bitreq::Response, bitreq::Error> {
     if matches!(target, RouteTarget::Builtin(BuiltinProvider::Deepgram)) {
         let url = build_deepgram_url(&provider_cfg.url, model, language, vocabulary);
-        let req = agent
-            .post(&url)
-            .header("Content-Type", &sanitize_header_value(&file.content_type));
+        let req = bitreq::post(&url)
+            .with_timeout(UPSTREAM_TIMEOUT)
+            .with_header("Content-Type", sanitize_header_value(&file.content_type))
+            .with_body(file.data.as_slice());
         let req = match provider_cfg.api_key.as_deref() {
-            Some(key) => req.header("Authorization", &format!("Token {key}")),
+            Some(key) => req.with_header("Authorization", format!("Token {key}")),
             None => req,
         };
-        return req.send(&file.data[..]);
+        return req.send();
     }
 
     let out_boundary = make_boundary();
@@ -903,18 +888,21 @@ fn send_upstream_request(
         file,
     );
 
-    let req = agent.post(&provider_cfg.url).header(
-        "Content-Type",
-        &format!("multipart/form-data; boundary={out_boundary}"),
-    );
+    let req = bitreq::post(&provider_cfg.url)
+        .with_timeout(UPSTREAM_TIMEOUT)
+        .with_header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={out_boundary}"),
+        )
+        .with_body(out_body);
     let req = match (target, provider_cfg.api_key.as_deref()) {
         (RouteTarget::Builtin(BuiltinProvider::ElevenLabs), Some(key)) => {
-            req.header("xi-api-key", key)
+            req.with_header("xi-api-key", key)
         }
-        (_, Some(key)) => req.header("Authorization", &format!("Bearer {key}")),
+        (_, Some(key)) => req.with_header("Authorization", format!("Bearer {key}")),
         (_, None) => req,
     };
-    req.send(&out_body[..])
+    req.send()
 }
 
 fn parse_upstream_response(
@@ -1715,12 +1703,8 @@ mod tests {
             "STT_ENDPOINT_SPARK_URL",
             &format!("http://{addr}/v1"),
         )]));
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(2)))
-            .build()
-            .into();
 
-        let discovered = discover_custom_models(&agent, &providers);
+        let discovered = discover_custom_models(&providers);
         assert_eq!(
             discovered.get("spark").map(Vec::as_slice),
             Some(

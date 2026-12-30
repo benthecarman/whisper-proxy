@@ -1,7 +1,5 @@
 {
   lib,
-  aws-lc,
-  pkg-config,
   rustPlatform,
 }:
 
@@ -18,12 +16,10 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ aws-lc ];
   cargoLock.lockFile = ./Cargo.lock;
 
   meta = {
-    description = "OpenAI-compatible speech-to-text router (Mistral, OpenAI, Groq, Deepgram, ElevenLabs, xAI)";
+    description = "OpenAI-compatible speech-to-text router (hosted, local, and custom endpoints)";
     homepage = "https://github.com/benthecarman/whisper-proxy";
     license = lib.licenses.mit;
     mainProgram = "whisper-proxy";
