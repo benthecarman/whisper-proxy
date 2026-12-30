@@ -16,7 +16,12 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock = {
+    lockFile = ./Cargo.lock;
+    outputHashes = {
+      "tinyasr-0.1.0" = "sha256-ncOUDjXF8KAEr+8hBkEPMTKRN824hAaMWd47lEelP+c=";
+    };
+  };
 
   meta = {
     description = "OpenAI-compatible speech-to-text router (hosted, local, and custom endpoints)";

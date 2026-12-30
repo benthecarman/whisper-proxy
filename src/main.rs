@@ -3,6 +3,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ const GROQ_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
 const DEEPGRAM_MODELS: &[&str] = &["nova-3", "nova-2"];
 const ELEVENLABS_MODELS: &[&str] = &["scribe_v2", "scribe_v1"];
 const XAI_MODELS: &[&str] = &["grok-voice-transcribe-2.0"];
+const TINYASR_MODELS: &[&str] = &["tinyasr"];
+const DEFAULT_TINYASR_THREADS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BuiltinProvider {
@@ -43,6 +46,7 @@ enum BuiltinProvider {
     Deepgram,
     ElevenLabs,
     Xai,
+    TinyAsr,
 }
 
 impl BuiltinProvider {
@@ -53,6 +57,7 @@ impl BuiltinProvider {
         BuiltinProvider::Deepgram,
         BuiltinProvider::ElevenLabs,
         BuiltinProvider::Xai,
+        BuiltinProvider::TinyAsr,
     ];
 
     fn from_prefix(prefix: &str) -> Option<Self> {
@@ -63,6 +68,7 @@ impl BuiltinProvider {
             "deepgram" => Some(BuiltinProvider::Deepgram),
             "elevenlabs" => Some(BuiltinProvider::ElevenLabs),
             "xai" => Some(BuiltinProvider::Xai),
+            "tinyasr" => Some(BuiltinProvider::TinyAsr),
             _ => None,
         }
     }
@@ -75,6 +81,7 @@ impl BuiltinProvider {
             BuiltinProvider::Deepgram => "deepgram",
             BuiltinProvider::ElevenLabs => "elevenlabs",
             BuiltinProvider::Xai => "xai",
+            BuiltinProvider::TinyAsr => "tinyasr",
         }
     }
 
@@ -86,6 +93,7 @@ impl BuiltinProvider {
             BuiltinProvider::Deepgram => "Deepgram",
             BuiltinProvider::ElevenLabs => "ElevenLabs",
             BuiltinProvider::Xai => "xAI",
+            BuiltinProvider::TinyAsr => "TinyASR",
         }
     }
 
@@ -97,6 +105,7 @@ impl BuiltinProvider {
             BuiltinProvider::Deepgram => DEEPGRAM_MODELS,
             BuiltinProvider::ElevenLabs => ELEVENLABS_MODELS,
             BuiltinProvider::Xai => XAI_MODELS,
+            BuiltinProvider::TinyAsr => TINYASR_MODELS,
         }
     }
 }
@@ -128,6 +137,12 @@ struct CustomEndpoint {
     models: Vec<String>,
 }
 
+struct TinyAsrEngine {
+    models: tinyasr::Models,
+    default_lang: String,
+    beam: usize,
+}
+
 #[derive(Default)]
 struct Providers {
     mistral: Option<ProviderConfig>,
@@ -136,6 +151,7 @@ struct Providers {
     deepgram: Option<ProviderConfig>,
     elevenlabs: Option<ProviderConfig>,
     xai: Option<ProviderConfig>,
+    tinyasr_enabled: bool,
     /// Named OpenAI-compatible endpoints (including `"local"` from `LOCAL_STT_URL`
     /// and arbitrary `STT_ENDPOINT_<NAME>_URL` entries).
     custom: BTreeMap<String, CustomEndpoint>,
@@ -211,6 +227,9 @@ impl Providers {
             );
         }
 
+        let tinyasr_enabled =
+            get_var("TINYASR_MODEL_PATH").is_some() && get_var("TINYASR_VAD_PATH").is_some();
+
         Self {
             mistral: load("MISTRAL_API_KEY", "MISTRAL_STT_URL", DEFAULT_MISTRAL_URL),
             openai: load("OPENAI_API_KEY", "OPENAI_STT_URL", DEFAULT_OPENAI_URL),
@@ -222,7 +241,15 @@ impl Providers {
                 DEFAULT_ELEVENLABS_URL,
             ),
             xai: load("XAI_API_KEY", "XAI_STT_URL", DEFAULT_XAI_URL),
+            tinyasr_enabled,
             custom,
+        }
+    }
+
+    fn has_builtin(&self, provider: BuiltinProvider) -> bool {
+        match provider {
+            BuiltinProvider::TinyAsr => self.tinyasr_enabled,
+            other => self.get_builtin(other).is_some(),
         }
     }
 
@@ -234,6 +261,14 @@ impl Providers {
             BuiltinProvider::Deepgram => self.deepgram.as_ref(),
             BuiltinProvider::ElevenLabs => self.elevenlabs.as_ref(),
             BuiltinProvider::Xai => self.xai.as_ref(),
+            BuiltinProvider::TinyAsr => None,
+        }
+    }
+
+    fn has_target(&self, target: &RouteTarget) -> bool {
+        match target {
+            RouteTarget::Builtin(p) => self.has_builtin(*p),
+            RouteTarget::Custom(name) => self.custom.contains_key(name),
         }
     }
 
@@ -248,7 +283,7 @@ impl Providers {
         let mut names: Vec<String> = BuiltinProvider::ALL
             .iter()
             .copied()
-            .filter(|&p| self.get_builtin(p).is_some())
+            .filter(|&p| self.has_builtin(p))
             .map(|p| p.owned_by().to_string())
             .collect();
         names.extend(self.custom.keys().cloned());
@@ -257,7 +292,7 @@ impl Providers {
 
     fn default_model(&self) -> Option<String> {
         for &p in BuiltinProvider::ALL {
-            if self.get_builtin(p).is_some() {
+            if self.has_builtin(p) {
                 return Some(p.static_models()[0].to_string());
             }
         }
@@ -292,6 +327,7 @@ struct Config {
     listen: String,
     default_model: String,
     providers: Providers,
+    tinyasr: Option<TinyAsrEngine>,
     vocabulary: Vec<String>,
 }
 
@@ -465,13 +501,70 @@ fn parse_vocabulary(file_contents: Option<&str>, env_csv: Option<&str>) -> Vec<S
     vocabulary
 }
 
+fn load_tinyasr_from_env() -> Option<TinyAsrEngine> {
+    let model_path = read_non_empty_env("TINYASR_MODEL_PATH")?;
+    let vad_path = read_non_empty_env("TINYASR_VAD_PATH").unwrap_or_else(|| {
+        eprintln!("TINYASR_MODEL_PATH is set but TINYASR_VAD_PATH is missing");
+        std::process::exit(1);
+    });
+
+    let mut models = tinyasr::Models::load_file(&model_path, &vad_path).unwrap_or_else(|err| {
+        eprintln!("Failed loading TinyASR model ({model_path}, {vad_path}): {err}");
+        std::process::exit(1);
+    });
+
+    if let Some(par_path) = read_non_empty_env("TINYASR_PAR_PATH") {
+        models
+            .set_para_file(Some(Path::new(&par_path)))
+            .unwrap_or_else(|err| {
+                eprintln!("Failed loading TinyASR paragraph model ({par_path}): {err}");
+                std::process::exit(1);
+            });
+    }
+
+    let threads = read_non_empty_env("TINYASR_THREADS")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_TINYASR_THREADS);
+    models.set_threads(threads);
+
+    let beam = read_non_empty_env("TINYASR_BEAM")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(tinyasr::DEFAULT_BEAM);
+
+    let langs = models.langs();
+    let default_lang = read_non_empty_env("TINYASR_DEFAULT_LANG")
+        .filter(|requested| langs.iter().any(|l| l.eq_ignore_ascii_case(requested)))
+        .or_else(|| {
+            langs
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case("en"))
+                .map(|l| (*l).to_string())
+        })
+        .or_else(|| langs.first().map(|l| (*l).to_string()))
+        .unwrap_or_else(|| "en".to_string());
+
+    eprintln!(
+        "Loaded TinyASR ({model_path}, langs: [{}], default_lang: {default_lang}, threads: {threads}, beam: {beam})",
+        langs.join(", "),
+    );
+
+    Some(TinyAsrEngine {
+        models,
+        default_lang,
+        beam,
+    })
+}
+
 fn main() {
+    let tinyasr = load_tinyasr_from_env();
     let providers = Providers::from_env();
     let configured = providers.configured_names();
 
     if configured.is_empty() {
         eprintln!(
-            "No STT providers configured (set one or more of MISTRAL_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, DEEPGRAM_API_KEY, ELEVENLABS_API_KEY, XAI_API_KEY, LOCAL_STT_URL, or STT_ENDPOINT_<NAME>_URL)"
+            "No STT providers configured (set one or more of MISTRAL_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, DEEPGRAM_API_KEY, ELEVENLABS_API_KEY, XAI_API_KEY, TINYASR_MODEL_PATH+TINYASR_VAD_PATH, LOCAL_STT_URL, or STT_ENDPOINT_<NAME>_URL)"
         );
         std::process::exit(1);
     }
@@ -502,6 +595,7 @@ fn main() {
         listen: listen.clone(),
         default_model,
         providers,
+        tinyasr,
         vocabulary,
     };
 
@@ -575,6 +669,8 @@ fn parse_route_target<'a>(raw: &'a str, providers: &Providers) -> Option<(RouteT
         Some((RouteTarget::Builtin(BuiltinProvider::ElevenLabs), raw))
     } else if raw.starts_with("grok-") {
         Some((RouteTarget::Builtin(BuiltinProvider::Xai), raw))
+    } else if raw == "tinyasr" || raw.starts_with("tinyasr-") {
+        Some((RouteTarget::Builtin(BuiltinProvider::TinyAsr), raw))
     } else if is_local_model_prefix(raw) {
         Some((RouteTarget::Custom("local".to_string()), raw))
     } else {
@@ -594,7 +690,7 @@ fn resolve_route<'a>(
             .ok_or_else(|| format!("Unsupported default model: {default_model}"))?,
     };
 
-    if providers.get(&target).is_none() {
+    if !providers.has_target(&target) {
         return Err(format!(
             "{} is not configured for model '{model}'",
             target.label()
@@ -690,7 +786,7 @@ fn models_list_json(
     };
 
     if let Some((target, _)) = parse_route_target(default_model, providers)
-        && providers.get(&target).is_some()
+        && providers.has_target(&target)
     {
         let owner = match &target {
             RouteTarget::Builtin(p) => p.owned_by(),
@@ -699,7 +795,7 @@ fn models_list_json(
         push_unique(default_model, owner);
     }
     for &provider in BuiltinProvider::ALL {
-        if providers.get_builtin(provider).is_some() {
+        if providers.has_builtin(provider) {
             for &model in provider.static_models() {
                 push_unique(model, provider.owned_by());
             }
@@ -788,16 +884,43 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
                 return;
             }
         };
-    let provider_cfg = cfg
-        .providers
-        .get(&target)
-        .expect("checked by resolve_route");
     let language = normalize_language(form.language.as_deref());
     let prompt = form
         .prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if matches!(target, RouteTarget::Builtin(BuiltinProvider::TinyAsr)) {
+        let Some(engine) = cfg.tinyasr.as_ref() else {
+            respond_error(req, 500, "TinyASR engine is not loaded");
+            return;
+        };
+        match transcribe_tinyasr(
+            engine,
+            &file.data,
+            language.as_deref(),
+            prompt,
+            &cfg.vocabulary,
+        ) {
+            Ok(out) => {
+                if response_format == "text" {
+                    respond_text(req, &out.text);
+                } else {
+                    let json = serde_json::to_string(&out)
+                        .unwrap_or_else(|_| r#"{"text":""}"#.to_string());
+                    respond_json(req, 200, &json);
+                }
+            }
+            Err((status, msg)) => respond_error(req, status, &msg),
+        }
+        return;
+    }
+
+    let provider_cfg = cfg
+        .providers
+        .get(&target)
+        .expect("checked by resolve_route");
 
     let upstream_res = send_upstream_request(
         &target,
@@ -1017,6 +1140,161 @@ fn respond_error(req: Request, status: u16, message: &str) {
     })
     .unwrap_or_else(|_| r#"{"error":{"message":"Internal error"}}"#.to_string());
     respond_json(req, status, &json);
+}
+
+fn format_tinyasr_words(words: &[tinyasr::Word]) -> String {
+    let mut out = String::new();
+    for word in words {
+        if !out.is_empty() && !word.join && !out.ends_with('\n') && !word.text.starts_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(&word.text);
+    }
+    out.trim().to_string()
+}
+
+/// Decodes a RIFF/WAVE file (PCM16 or IEEE float32, mono or multi-channel, any sample rate)
+/// into 16 kHz mono f32 samples in `[-1.0, 1.0]` for TinyASR.
+fn decode_wav_to_16k_mono_f32(wav: &[u8]) -> Result<Vec<f32>, &'static str> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("TinyASR requires WAV audio (RIFF/WAVE)");
+    }
+
+    let mut pos = 12;
+    let mut fmt_info: Option<(u16, u16, u32, u16)> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(wav.len());
+        let chunk = &wav[pos..end];
+
+        if id == b"fmt " && chunk.len() >= 16 {
+            let audio_format = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+            fmt_info = Some((audio_format, channels, sample_rate, bits_per_sample));
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+            break;
+        }
+
+        pos = end.saturating_add(size & 1);
+    }
+
+    let (audio_format, channels, sample_rate, bits_per_sample) =
+        fmt_info.ok_or("WAV missing fmt chunk")?;
+    let data = data_slice.ok_or("WAV missing data chunk")?;
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV has invalid channels or sample rate");
+    }
+
+    let ch = channels as usize;
+    let mono: Vec<f32> = match (audio_format, bits_per_sample) {
+        (1, 16) => {
+            let frame_bytes = ch * 2;
+            let mut out = Vec::with_capacity(data.len() / frame_bytes);
+            for frame in data.chunks_exact(frame_bytes) {
+                let mut sum = 0.0f32;
+                for sample in frame.as_chunks::<2>().0 {
+                    sum += i16::from_le_bytes(*sample) as f32 / 32768.0;
+                }
+                out.push(sum / ch as f32);
+            }
+            out
+        }
+        (3, 32) => {
+            let frame_bytes = ch * 4;
+            let mut out = Vec::with_capacity(data.len() / frame_bytes);
+            for frame in data.chunks_exact(frame_bytes) {
+                let mut sum = 0.0f32;
+                for sample in frame.as_chunks::<4>().0 {
+                    sum += f32::from_le_bytes(*sample).clamp(-1.0, 1.0);
+                }
+                out.push(sum / ch as f32);
+            }
+            out
+        }
+        _ => return Err("TinyASR supports only PCM16 or 32-bit float WAV audio"),
+    };
+
+    if sample_rate == tinyasr::SAMPLE_RATE || mono.is_empty() {
+        return Ok(mono);
+    }
+
+    let ratio = sample_rate as f64 / tinyasr::SAMPLE_RATE as f64;
+    let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src = i as f64 * ratio;
+        let idx = src.floor() as usize;
+        let frac = (src - idx as f64) as f32;
+        let s0 = mono[idx.min(mono.len() - 1)];
+        let s1 = mono[(idx + 1).min(mono.len() - 1)];
+        resampled.push(s0 + (s1 - s0) * frac);
+    }
+    Ok(resampled)
+}
+
+fn transcribe_tinyasr(
+    engine: &TinyAsrEngine,
+    audio: &[u8],
+    language: Option<&str>,
+    prompt: Option<&str>,
+    vocabulary: &[String],
+) -> Result<TranscriptionResponse, (u16, String)> {
+    let samples = decode_wav_to_16k_mono_f32(audio).map_err(|msg| (400, msg.to_string()))?;
+    if samples.is_empty() {
+        return Ok(TranscriptionResponse {
+            text: String::new(),
+            language: None,
+        });
+    }
+
+    let langs = engine.models.langs();
+    let selected_lang = language
+        .and_then(|req_lang| {
+            langs
+                .iter()
+                .find(|l| {
+                    l.eq_ignore_ascii_case(req_lang)
+                        || l.split(['-', '_'])
+                            .next()
+                            .is_some_and(|base| base.eq_ignore_ascii_case(req_lang))
+                })
+                .copied()
+        })
+        .unwrap_or(engine.default_lang.as_str());
+
+    let mut tr = tinyasr::Transcription::new(&engine.models, selected_lang, engine.beam)
+        .map_err(|err| (500, format!("TinyASR init failed: {err}")))?;
+
+    let mut phrases: Vec<&str> = vocabulary.iter().map(String::as_str).collect();
+    if let Some(extra) = prompt {
+        for term in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !phrases.contains(&term) {
+                phrases.push(term);
+            }
+        }
+    }
+    if !phrases.is_empty() {
+        tr.set_context_phrases(&phrases, tinyasr::DEFAULT_CONTEXT_SCORE);
+    }
+
+    tr.push(&samples);
+    tr.finish();
+    let mut words: Vec<tinyasr::Word> = Vec::new();
+    for piece in tr {
+        words.extend(piece);
+    }
+
+    Ok(TranscriptionResponse {
+        text: format_tinyasr_words(&words),
+        language: Some(selected_lang.to_string()),
+    })
 }
 
 fn normalize_language(raw: Option<&str>) -> Option<String> {
@@ -1267,8 +1545,8 @@ fn build_upstream_multipart(
                 append_text_field(&mut buf, boundary, "keyterm", term);
             }
         }
-        RouteTarget::Builtin(BuiltinProvider::Deepgram) => {
-            unreachable!("Deepgram sends raw audio body")
+        RouteTarget::Builtin(BuiltinProvider::Deepgram | BuiltinProvider::TinyAsr) => {
+            unreachable!("Deepgram and TinyASR do not use multipart HTTP")
         }
     }
 
@@ -1307,6 +1585,8 @@ mod tests {
             ("DEEPGRAM_API_KEY", "test-key"),
             ("ELEVENLABS_API_KEY", "test-key"),
             ("XAI_API_KEY", "test-key"),
+            ("TINYASR_MODEL_PATH", "/models/en-ru-uk.tzf"),
+            ("TINYASR_VAD_PATH", "/models/silero_vad.onnx"),
             ("LOCAL_STT_URL", "http://127.0.0.1:8000/v1"),
             ("LOCAL_STT_MODELS", "parakeet-tdt-0.6b-v2"),
             (
@@ -1415,6 +1695,14 @@ mod tests {
                 "grok-voice-transcribe-2.0"
             )
         );
+        assert_eq!(
+            resolve_route(Some("tinyasr"), def, &p).unwrap(),
+            (RouteTarget::Builtin(BuiltinProvider::TinyAsr), "tinyasr")
+        );
+        assert_eq!(
+            resolve_route(Some("tinyasr/en"), def, &p).unwrap(),
+            (RouteTarget::Builtin(BuiltinProvider::TinyAsr), "en")
+        );
         // Local endpoint via explicit LOCAL_STT_MODELS, local-only prefixes, and prefix override.
         assert_eq!(
             resolve_route(Some("parakeet-tdt-0.6b-v2"), def, &p).unwrap(),
@@ -1465,6 +1753,46 @@ mod tests {
         let mistral_only = Providers::from_map(&env_map(&[("MISTRAL_API_KEY", "k")]));
         assert!(resolve_route(Some("gpt-transcribe"), def, &mistral_only).is_err());
         assert!(resolve_route(Some("parakeet-tdt-0.6b-v2"), def, &mistral_only).is_err());
+        assert!(resolve_route(Some("tinyasr"), def, &mistral_only).is_err());
+    }
+
+    #[test]
+    fn decodes_wav_and_formats_tinyasr_words() {
+        let wav = make_pcm16_wav(&[0, 16384, -16384, 32767]);
+        let decoded = decode_wav_to_16k_mono_f32(&wav).expect("valid pcm16 wav");
+        assert_eq!(decoded.len(), 4);
+        assert!((decoded[0] - 0.0).abs() < 1e-6);
+        assert!((decoded[1] - 0.5).abs() < 1e-4);
+        assert!((decoded[2] + 0.5).abs() < 1e-4);
+        assert!(decode_wav_to_16k_mono_f32(b"not a wav").is_err());
+
+        let words = vec![
+            tinyasr::Word {
+                text: "Hello".into(),
+                start: 0.0,
+                end: 0.2,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "world.".into(),
+                start: 0.2,
+                end: 0.5,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "\n\nNext".into(),
+                start: 0.6,
+                end: 0.8,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "!".into(),
+                start: 0.8,
+                end: 0.9,
+                join: true,
+            },
+        ];
+        assert_eq!(format_tinyasr_words(&words), "Hello world.\n\nNext!");
     }
 
     #[test]

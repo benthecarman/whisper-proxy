@@ -14,6 +14,7 @@ Built to plug hosted, local, and self-hosted speech-to-text backends — includi
   - **Deepgram**: `nova-*` → `POST /v1/listen` (raw audio body, `Token` auth, `smart_format=true`, `keyterm` on `nova-3`)
   - **ElevenLabs**: `scribe_*` → `POST /v1/speech-to-text` (`xi-api-key` auth, `model_id`, `keyterms` on `scribe_v2`)
   - **xAI**: `grok-*` → `POST /v1/stt` with `keyterm`
+  - **TinyASR (built-in, on-device CPU)**: `tinyasr` → runs Telegram's Apache 2.0 INT4 Zipformer (`dkaraush/tinyasr`) in-process on CPU with zero GPU usage and native hotword biasing (`set_context_phrases`)
   - **Local (`LOCAL_STT_URL`)**: forwards to any local STT server (`speaches`, `faster-whisper-server`, `whisper.cpp` `whisper-server`, `mlx-audio`, `vLLM`) with automatic `/v1/models` discovery
   - **Arbitrary named endpoints (`STT_ENDPOINT_<NAME>_URL`)**: add as many custom OpenAI-compatible upstreams as you want (Fireworks, Together, DeepInfra, a LAN/tailnet GPU box, LiteLLM, etc.) with optional auth, explicit model lists, and live `/v1/models` discovery
 - **Explicit provider prefixes**: Use `<provider>/<model>` (for example `openai/whisper-1`, `local/whisper-large-v3-turbo`, or `fireworks/whisper-v3-turbo`) to route any model ID directly.
@@ -33,6 +34,7 @@ Built to plug hosted, local, and self-hosted speech-to-text backends — includi
 | Deepgram | `nova-3`, `nova-2` | `nova-*`, `deepgram/*` | `DEEPGRAM_API_KEY` | `keyterm` (`nova-3`) |
 | ElevenLabs | `scribe_v2`, `scribe_v1` | `scribe_*`, `scribe-*`, `elevenlabs/*` | `ELEVENLABS_API_KEY` | `keyterms` (`scribe_v2`+) |
 | xAI | `grok-voice-transcribe-2.0` | `grok-*`, `xai/*` | `XAI_API_KEY` | `keyterm` |
+| TinyASR (in-process CPU) | `tinyasr` | `tinyasr`, `tinyasr-*`, `tinyasr/*` | `TINYASR_MODEL_PATH` + `TINYASR_VAD_PATH` | `set_context_phrases` |
 | Local | `LOCAL_STT_MODELS` + discovered `/v1/models` | `LOCAL_STT_MODELS`, `local/*`, `parakeet-*`, `ggml-*`, `faster-whisper*`, `distil-whisper*`, `Systran/*`, `mlx-community/*` | `LOCAL_STT_URL` | `prompt` |
 | Arbitrary (`<name>`) | `STT_ENDPOINT_<NAME>_MODELS` + discovered `/v1/models` | `STT_ENDPOINT_<NAME>_MODELS`, `<name>/*` | `STT_ENDPOINT_<NAME>_URL` | `prompt` |
 
@@ -48,6 +50,12 @@ Configure any subset of providers; only configured providers are advertised by `
 | `DEEPGRAM_API_KEY` | — | Enables Deepgram Nova models |
 | `ELEVENLABS_API_KEY` | — | Enables ElevenLabs Scribe models |
 | `XAI_API_KEY` | — | Enables xAI Grok STT models |
+| `TINYASR_MODEL_PATH` | — | Path to uncompressed TinyASR `.tzf` model file from `TelegramMessenger/TinyASR` (enables in-process `tinyasr` on CPU) |
+| `TINYASR_VAD_PATH` | — | Path to uncompressed `silero_vad.onnx` (required with `TINYASR_MODEL_PATH`) |
+| `TINYASR_PAR_PATH` | — | Optional path to uncompressed `tinypar.tpar` paragraphing model |
+| `TINYASR_THREADS` | `4` | CPU threads for TinyASR inference |
+| `TINYASR_BEAM` | `4` | Beam width for TinyASR decoding (`1` for greedy) |
+| `TINYASR_DEFAULT_LANG` | `en` (or first model language) | Default language code when the request omits `language` |
 | `LOCAL_STT_URL` | — | Local STT server URL: `/v1` base URL (auto-discovers `/v1/models`), full `/audio/transcriptions` URL, or custom path like `whisper.cpp`'s `http://127.0.0.1:8080/inference` |
 | `LOCAL_STT_API_KEY` | — | Optional Bearer token for `LOCAL_STT_URL` |
 | `LOCAL_STT_MODELS` | — | Optional comma-separated list of model IDs to advertise and route directly to `LOCAL_STT_URL` |
