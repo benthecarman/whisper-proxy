@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::Read;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -117,6 +118,13 @@ enum RouteTarget {
 }
 
 impl RouteTarget {
+    fn owned_by(&self) -> &str {
+        match self {
+            RouteTarget::Builtin(p) => p.owned_by(),
+            RouteTarget::Custom(name) => name.as_str(),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             RouteTarget::Builtin(p) => p.label().to_string(),
@@ -323,12 +331,29 @@ impl Providers {
     }
 }
 
+struct ArchiveConfig {
+    dir: PathBuf,
+    include_silence: bool,
+    seq: AtomicU64,
+}
+
+impl ArchiveConfig {
+    fn new(dir: PathBuf, include_silence: bool) -> Self {
+        Self {
+            dir,
+            include_silence,
+            seq: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Config {
     listen: String,
     default_model: String,
     providers: Providers,
     tinyasr: Option<TinyAsrEngine>,
     vocabulary: Vec<String>,
+    archive: Option<ArchiveConfig>,
 }
 
 #[derive(Deserialize)]
@@ -392,6 +417,39 @@ struct TranscriptionResponse {
     language: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ArchiveRecord {
+    id: String,
+    timestamp: String,
+    timestamp_ms: u64,
+    status: String,
+    audio_file: String,
+    metadata_file: String,
+    audio_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_duration_ms: Option<u64>,
+    content_type: String,
+    original_filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detected_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    response_format: String,
+    latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 #[derive(Serialize)]
 struct ModelsListResponse {
     object: &'static str,
@@ -435,6 +493,11 @@ fn read_non_empty_env(name: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn read_bool_env(name: &str) -> bool {
+    read_non_empty_env(name)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn normalize_endpoint_name(raw: &str) -> String {
@@ -590,6 +653,15 @@ fn main() {
     let vocab_env = read_non_empty_env("STT_VOCABULARY");
     let vocabulary = parse_vocabulary(vocab_file_contents.as_deref(), vocab_env.as_deref());
 
+    let archive = read_non_empty_env("STT_ARCHIVE_DIR").map(|raw_dir| {
+        let dir = PathBuf::from(raw_dir);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            eprintln!("Failed creating STT_ARCHIVE_DIR ({}): {err}", dir.display());
+            std::process::exit(1);
+        }
+        ArchiveConfig::new(dir, read_bool_env("STT_ARCHIVE_INCLUDE_SILENCE"))
+    });
+
     let listen = format!("{host}:{port}");
     let config = Config {
         listen: listen.clone(),
@@ -597,18 +669,25 @@ fn main() {
         providers,
         tinyasr,
         vocabulary,
+        archive,
     };
 
     let server = Server::http(&config.listen).unwrap_or_else(|err| {
         eprintln!("Failed to bind {}: {err}", config.listen);
         std::process::exit(1);
     });
+    let archive_desc = config
+        .archive
+        .as_ref()
+        .map(|a| format!(", archive: {}", a.dir.display()))
+        .unwrap_or_default();
     eprintln!(
-        "whisper-proxy listening on http://{} (default: {}, providers: [{}], vocabulary: {} terms)",
+        "whisper-proxy listening on http://{} (default: {}, providers: [{}], vocabulary: {} terms{})",
         config.listen,
         config.default_model,
         configured.join(", "),
         config.vocabulary.len(),
+        archive_desc,
     );
 
     for request in server.incoming_requests() {
@@ -858,32 +937,18 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         return;
     };
 
+    let started_at = Instant::now();
     let response_format = form
         .response_format
         .as_deref()
         .unwrap_or("json")
         .trim()
         .to_ascii_lowercase();
-
-    // Short-circuit pure silence before calling upstream so vocabulary biasing
-    // terms cannot be hallucinated on silent clips.
-    if is_silent_pcm16_wav(&file.data) {
-        if response_format == "text" {
-            respond_text(req, "");
-        } else {
-            respond_json(req, 200, r#"{"text":""}"#);
-        }
-        return;
-    }
-
-    let (target, model) =
-        match resolve_route(form.model.as_deref(), &cfg.default_model, &cfg.providers) {
-            Ok(route) => route,
-            Err(msg) => {
-                respond_error(req, 400, &msg);
-                return;
-            }
-        };
+    let requested_model = form
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let language = normalize_language(form.language.as_deref());
     let prompt = form
         .prompt
@@ -891,90 +956,167 @@ fn handle_transcription(mut req: Request, cfg: &Config) {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if matches!(target, RouteTarget::Builtin(BuiltinProvider::TinyAsr)) {
-        let Some(engine) = cfg.tinyasr.as_ref() else {
-            respond_error(req, 500, "TinyASR engine is not loaded");
-            return;
-        };
-        match transcribe_tinyasr(
-            engine,
-            &file.data,
-            language.as_deref(),
-            prompt,
-            &cfg.vocabulary,
-        ) {
-            Ok(out) => {
-                if response_format == "text" {
-                    respond_text(req, &out.text);
-                } else {
-                    let json = serde_json::to_string(&out)
-                        .unwrap_or_else(|_| r#"{"text":""}"#.to_string());
-                    respond_json(req, 200, &json);
-                }
-            }
-            Err((status, msg)) => respond_error(req, status, &msg),
+    // Short-circuit pure silence before calling upstream so vocabulary biasing
+    // terms cannot be hallucinated on silent clips.
+    if is_silent_pcm16_wav(&file.data) {
+        let archive_id = cfg
+            .archive
+            .as_ref()
+            .filter(|a| a.include_silence)
+            .and_then(|archive| {
+                archive_transcription(
+                    archive,
+                    ArchiveInput {
+                        file: &file,
+                        status: "silent",
+                        provider: None,
+                        requested_model,
+                        resolved_model: None,
+                        requested_language: language.as_deref(),
+                        detected_language: None,
+                        prompt,
+                        response_format: &response_format,
+                        latency_ms: started_at.elapsed().as_millis() as u64,
+                        text: Some(""),
+                        error: None,
+                    },
+                )
+                .map_err(|err| eprintln!("Failed archiving silent clip: {err}"))
+                .ok()
+            });
+        if response_format == "text" {
+            respond_text_with_id(req, "", archive_id.as_deref());
+        } else {
+            respond_json_with_id(req, 200, r#"{"text":""}"#, archive_id.as_deref());
         }
         return;
     }
 
-    let provider_cfg = cfg
-        .providers
-        .get(&target)
-        .expect("checked by resolve_route");
+    let (target, model) = match resolve_route(requested_model, &cfg.default_model, &cfg.providers) {
+        Ok(route) => route,
+        Err(msg) => {
+            let archive_id = maybe_archive(
+                cfg.archive.as_ref(),
+                ArchiveInput {
+                    file: &file,
+                    status: "error",
+                    provider: None,
+                    requested_model,
+                    resolved_model: None,
+                    requested_language: language.as_deref(),
+                    detected_language: None,
+                    prompt,
+                    response_format: &response_format,
+                    latency_ms: started_at.elapsed().as_millis() as u64,
+                    text: None,
+                    error: Some(&msg),
+                },
+            );
+            respond_error_with_id(req, 400, &msg, archive_id.as_deref());
+            return;
+        }
+    };
+
+    let result = execute_transcription(cfg, &target, model, language.as_deref(), prompt, &file);
+    let latency_ms = started_at.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(out) => {
+            let archive_id = maybe_archive(
+                cfg.archive.as_ref(),
+                ArchiveInput {
+                    file: &file,
+                    status: "ok",
+                    provider: Some(target.owned_by()),
+                    requested_model,
+                    resolved_model: Some(model),
+                    requested_language: language.as_deref(),
+                    detected_language: out.language.as_deref(),
+                    prompt,
+                    response_format: &response_format,
+                    latency_ms,
+                    text: Some(&out.text),
+                    error: None,
+                },
+            );
+            if response_format == "text" {
+                respond_text_with_id(req, &out.text, archive_id.as_deref());
+            } else {
+                let json =
+                    serde_json::to_string(&out).unwrap_or_else(|_| r#"{"text":""}"#.to_string());
+                respond_json_with_id(req, 200, &json, archive_id.as_deref());
+            }
+        }
+        Err((status, msg)) => {
+            let archive_id = maybe_archive(
+                cfg.archive.as_ref(),
+                ArchiveInput {
+                    file: &file,
+                    status: "error",
+                    provider: Some(target.owned_by()),
+                    requested_model,
+                    resolved_model: Some(model),
+                    requested_language: language.as_deref(),
+                    detected_language: None,
+                    prompt,
+                    response_format: &response_format,
+                    latency_ms,
+                    text: None,
+                    error: Some(&msg),
+                },
+            );
+            respond_error_with_id(req, status, &msg, archive_id.as_deref());
+        }
+    }
+}
+
+fn execute_transcription(
+    cfg: &Config,
+    target: &RouteTarget,
+    model: &str,
+    language: Option<&str>,
+    prompt: Option<&str>,
+    file: &UploadedFile,
+) -> Result<TranscriptionResponse, (u16, String)> {
+    if matches!(target, RouteTarget::Builtin(BuiltinProvider::TinyAsr)) {
+        let Some(engine) = cfg.tinyasr.as_ref() else {
+            return Err((500, "TinyASR engine is not loaded".to_string()));
+        };
+        return transcribe_tinyasr(engine, &file.data, language, prompt, &cfg.vocabulary);
+    }
+
+    let provider_cfg = cfg.providers.get(target).expect("checked by resolve_route");
 
     let upstream_res = send_upstream_request(
-        &target,
+        target,
         provider_cfg,
         model,
-        language.as_deref(),
+        language,
         prompt,
         &cfg.vocabulary,
-        &file,
-    );
-
-    let upstream_res = match upstream_res {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("{} STT request failed: {err}", target.label());
-            respond_error(req, 502, "Upstream STT request failed");
-            return;
-        }
-    };
+        file,
+    )
+    .map_err(|err| {
+        eprintln!("{} STT request failed: {err}", target.label());
+        (502, "Upstream STT request failed".to_string())
+    })?;
 
     let status = u16::try_from(upstream_res.status_code).unwrap_or(502);
-    let upstream_text = match upstream_res.as_str() {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("Failed reading {} STT response: {err}", target.label());
-            respond_error(req, 502, "Failed reading upstream STT response");
-            return;
-        }
-    };
+    let upstream_text = upstream_res.as_str().map_err(|err| {
+        eprintln!("Failed reading {} STT response: {err}", target.label());
+        (502, "Failed reading upstream STT response".to_string())
+    })?;
 
     if !(200..300).contains(&status) {
         let preview: String = upstream_text.chars().take(200).collect();
         eprintln!("{} STT failed: HTTP {status} {preview}", target.label());
-        let msg = format!("Upstream STT error (HTTP {status})");
-        respond_error(req, status, &msg);
-        return;
+        return Err((status, format!("Upstream STT error (HTTP {status})")));
     }
 
-    let out = match parse_upstream_response(&target, upstream_text) {
-        Ok(out) => out,
-        Err(err) => {
-            eprintln!("Failed parsing {} STT JSON: {err}", target.label());
-            respond_error(req, 502, "Invalid JSON from upstream STT");
-            return;
-        }
-    };
-
-    if response_format == "text" {
-        respond_text(req, &out.text);
-        return;
-    }
-
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| r#"{"text":""}"#.to_string());
-    respond_json(req, 200, &json);
+    parse_upstream_response(target, upstream_text).map_err(|err| {
+        eprintln!("Failed parsing {} STT JSON: {err}", target.label());
+        (502, "Invalid JSON from upstream STT".to_string())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1118,28 +1260,289 @@ fn combine_prompt(client_prompt: Option<&str>, vocabulary: &[String]) -> Option<
     }
 }
 
-fn respond_text(req: Request, body: &str) {
+struct ArchiveInput<'a> {
+    file: &'a UploadedFile,
+    status: &'a str,
+    provider: Option<&'a str>,
+    requested_model: Option<&'a str>,
+    resolved_model: Option<&'a str>,
+    requested_language: Option<&'a str>,
+    detected_language: Option<&'a str>,
+    prompt: Option<&'a str>,
+    response_format: &'a str,
+    latency_ms: u64,
+    text: Option<&'a str>,
+    error: Option<&'a str>,
+}
+
+fn maybe_archive(archive: Option<&ArchiveConfig>, input: ArchiveInput<'_>) -> Option<String> {
+    let archive = archive?;
+    match archive_transcription(archive, input) {
+        Ok(id) => Some(id),
+        Err(err) => {
+            eprintln!(
+                "Failed archiving transcription to {}: {err}",
+                archive.dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Converts Unix epoch milliseconds into `(year, month, day, hour, min, sec, millis)` in UTC.
+fn utc_datetime_parts(timestamp_ms: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let total_secs = timestamp_ms / 1000;
+    let millis = (timestamp_ms % 1000) as u32;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = (total_secs % 86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    (year, m as u32, d as u32, hour, min, sec, millis)
+}
+
+fn infer_audio_extension(filename: &str, content_type: &str, data: &[u8]) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        let lower = ext.trim().to_ascii_lowercase();
+        if (1..=8).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return lower;
+        }
+    }
+
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let from_mime = match mime.as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" | "application/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        "audio/webm" | "video/webm" => Some("webm"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "audio/aac" => Some("aac"),
+        "video/mp4" => Some("mp4"),
+        _ => None,
+    };
+    if let Some(ext) = from_mime {
+        return ext.to_string();
+    }
+
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return "wav".to_string();
+    }
+    if data.starts_with(b"fLaC") {
+        return "flac".to_string();
+    }
+    if data.starts_with(b"OggS") {
+        return "ogg".to_string();
+    }
+    if data.starts_with(b"\x1a\x45\xdf\xa3") {
+        return "webm".to_string();
+    }
+    if data.starts_with(b"ID3") || (data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)
+    {
+        return "mp3".to_string();
+    }
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return "m4a".to_string();
+    }
+
+    "bin".to_string()
+}
+
+fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut pos = 12;
+    let mut byte_rate: Option<u32> = None;
+    let mut data_len: Option<usize> = None;
+
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(wav.len());
+        let chunk = &wav[pos..end];
+
+        if id == b"fmt " && chunk.len() >= 16 {
+            let channels = u16::from_le_bytes([chunk[2], chunk[3]]) as u32;
+            let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let raw_byte_rate = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]) as u32;
+            let computed = sample_rate
+                .saturating_mul(channels)
+                .saturating_mul(bits_per_sample / 8);
+            byte_rate = (raw_byte_rate > 0)
+                .then_some(raw_byte_rate)
+                .or((computed > 0).then_some(computed));
+        } else if id == b"data" {
+            data_len = Some(chunk.len());
+            break;
+        }
+
+        pos = end.saturating_add(size & 1);
+    }
+
+    let rate = byte_rate? as u128;
+    let bytes = data_len? as u128;
+    Some(((bytes * 1000) / rate) as u64)
+}
+
+fn archive_transcription_at(
+    archive: &ArchiveConfig,
+    timestamp_ms: u64,
+    input: ArchiveInput<'_>,
+) -> io::Result<String> {
+    let (year, month, day, hour, min, sec, millis) = utc_datetime_parts(timestamp_ms);
+    let date_dir = format!("{year:04}-{month:02}-{day:02}");
+    let timestamp =
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z");
+    let id_prefix = format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}{sec:02}.{millis:03}Z");
+
+    let day_path = archive.dir.join(&date_dir);
+    fs::create_dir_all(&day_path)?;
+
+    let ext = infer_audio_extension(
+        &input.file.filename,
+        &input.file.content_type,
+        &input.file.data,
+    );
+
+    let mut chosen: Option<(String, String)> = None;
+    for _ in 0..1000 {
+        let seq = archive.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = format!("{id_prefix}-{seq:04}");
+        let audio_rel = format!("{date_dir}/{id}.{ext}");
+        let audio_abs = archive.dir.join(&audio_rel);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&audio_abs)
+        {
+            Ok(mut f) => {
+                f.write_all(&input.file.data)?;
+                chosen = Some((id, audio_rel));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let (id, audio_file) = chosen.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Exhausted archive ID attempts for timestamp",
+        )
+    })?;
+
+    let metadata_file = format!("{date_dir}/{id}.json");
+    let record = ArchiveRecord {
+        id: id.clone(),
+        timestamp,
+        timestamp_ms,
+        status: input.status.to_string(),
+        audio_file,
+        metadata_file: metadata_file.clone(),
+        audio_bytes: input.file.data.len(),
+        audio_duration_ms: wav_duration_ms(&input.file.data),
+        content_type: input.file.content_type.clone(),
+        original_filename: input.file.filename.clone(),
+        provider: input.provider.map(str::to_string),
+        requested_model: input.requested_model.map(str::to_string),
+        resolved_model: input.resolved_model.map(str::to_string),
+        requested_language: input.requested_language.map(str::to_string),
+        detected_language: input.detected_language.map(str::to_string),
+        prompt: input.prompt.map(str::to_string),
+        response_format: input.response_format.to_string(),
+        latency_ms: input.latency_ms,
+        text: input.text.map(str::to_string),
+        error: input.error.map(str::to_string),
+    };
+
+    let mut pretty = serde_json::to_string_pretty(&record).map_err(io::Error::other)?;
+    pretty.push('\n');
+    fs::write(archive.dir.join(&metadata_file), pretty.as_bytes())?;
+
+    let mut jsonl_line = serde_json::to_string(&record).map_err(io::Error::other)?;
+    jsonl_line.push('\n');
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(archive.dir.join("transcriptions.jsonl"))?;
+    log_file.write_all(jsonl_line.as_bytes())?;
+
+    Ok(id)
+}
+
+fn archive_transcription(archive: &ArchiveConfig, input: ArchiveInput<'_>) -> io::Result<String> {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    archive_transcription_at(archive, timestamp_ms, input)
+}
+
+fn respond_text_with_id(req: Request, body: &str, archive_id: Option<&str>) {
     let header = Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap();
-    let response = Response::from_string(body)
+    let mut response = Response::from_string(body)
         .with_status_code(StatusCode(200))
         .with_header(header);
+    if let Some(id) = archive_id
+        && let Ok(id_header) = Header::from_bytes("X-Transcription-Id", id)
+    {
+        response.add_header(id_header);
+    }
     let _ = req.respond(response);
 }
 
 fn respond_json(req: Request, status: u16, body: &str) {
+    respond_json_with_id(req, status, body, None);
+}
+
+fn respond_json_with_id(req: Request, status: u16, body: &str, archive_id: Option<&str>) {
     let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let response = Response::from_string(body)
+    let mut response = Response::from_string(body)
         .with_status_code(StatusCode(status))
         .with_header(header);
+    if let Some(id) = archive_id
+        && let Ok(id_header) = Header::from_bytes("X-Transcription-Id", id)
+    {
+        response.add_header(id_header);
+    }
     let _ = req.respond(response);
 }
 
 fn respond_error(req: Request, status: u16, message: &str) {
+    respond_error_with_id(req, status, message, None);
+}
+
+fn respond_error_with_id(req: Request, status: u16, message: &str, archive_id: Option<&str>) {
     let json = serde_json::to_string(&ErrorBody {
         error: ErrorMessage { message },
     })
     .unwrap_or_else(|_| r#"{"error":{"message":"Internal error"}}"#.to_string());
-    respond_json(req, status, &json);
+    respond_json_with_id(req, status, &json, archive_id);
 }
 
 fn format_tinyasr_words(words: &[tinyasr::Word]) -> String {
@@ -2043,5 +2446,295 @@ mod tests {
             )
         );
         handle.join().unwrap();
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "whisper-proxy-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn formats_utc_datetime_parts() {
+        assert_eq!(utc_datetime_parts(0), (1970, 1, 1, 0, 0, 0, 0));
+        // 2024-02-29T23:59:59.999Z (leap day)
+        assert_eq!(
+            utc_datetime_parts(1_709_251_199_999),
+            (2024, 2, 29, 23, 59, 59, 999)
+        );
+        // 2000-02-29T12:34:56.789Z (century leap day)
+        assert_eq!(
+            utc_datetime_parts(951_827_696_789),
+            (2000, 2, 29, 12, 34, 56, 789)
+        );
+        // 2027-01-02T11:35:12.042Z
+        assert_eq!(
+            utc_datetime_parts(1_798_889_712_042),
+            (2027, 1, 2, 11, 35, 12, 42)
+        );
+    }
+
+    #[test]
+    fn infers_audio_extension_safely() {
+        assert_eq!(infer_audio_extension("clip.WAV", "audio/mpeg", b""), "wav");
+        assert_eq!(
+            infer_audio_extension("../../etc/passwd", "audio/webm; codecs=opus", b""),
+            "webm"
+        );
+        assert_eq!(
+            infer_audio_extension(
+                "blob",
+                "application/octet-stream",
+                b"RIFF\x00\x00\x00\x00WAVE"
+            ),
+            "wav"
+        );
+        assert_eq!(
+            infer_audio_extension("bad.ext/../../x", "audio/ogg", b""),
+            "ogg"
+        );
+        assert_eq!(
+            infer_audio_extension("unknown", "application/octet-stream", b"????"),
+            "bin"
+        );
+    }
+
+    #[test]
+    fn computes_wav_duration_ms() {
+        // 16000 samples at 16 kHz mono PCM16 = 1000 ms.
+        let wav = make_pcm16_wav(&vec![1000i16; 16_000]);
+        assert_eq!(wav_duration_ms(&wav), Some(1000));
+        assert_eq!(wav_duration_ms(b"not a wav"), None);
+    }
+
+    #[test]
+    fn archives_paired_audio_sidecar_and_jsonl() {
+        let dir = temp_test_dir("archive-unit");
+        let archive = ArchiveConfig::new(dir.clone(), false);
+        let wav = make_pcm16_wav(&[0, 2000, -2000, 1500]);
+        let file = UploadedFile {
+            filename: "speech.wav".into(),
+            content_type: "audio/wav".into(),
+            data: wav.clone(),
+        };
+
+        let ts = 1_798_889_712_042u64; // 2027-01-02T11:35:12.042Z
+        let id1 = archive_transcription_at(
+            &archive,
+            ts,
+            ArchiveInput {
+                file: &file,
+                status: "ok",
+                provider: Some("mistral"),
+                requested_model: Some("whisper-1"),
+                resolved_model: Some("voxtral-small-transcribe-3-1"),
+                requested_language: Some("en"),
+                detected_language: Some("en"),
+                prompt: None,
+                response_format: "json",
+                latency_ms: 123,
+                text: Some("hello speech therapy"),
+                error: None,
+            },
+        )
+        .expect("archive first clip");
+        assert_eq!(id1, "20270102T113512.042Z-0001");
+
+        // Second archive at the exact same millisecond gets a distinct ID even if sequence resets.
+        let restarted = ArchiveConfig::new(dir.clone(), false);
+        let id2 = archive_transcription_at(
+            &restarted,
+            ts,
+            ArchiveInput {
+                file: &file,
+                status: "error",
+                provider: Some("mistral"),
+                requested_model: Some("voxtral-small-transcribe-3-1"),
+                resolved_model: Some("voxtral-small-transcribe-3-1"),
+                requested_language: None,
+                detected_language: None,
+                prompt: None,
+                response_format: "json",
+                latency_ms: 45,
+                text: None,
+                error: Some("Upstream STT error (HTTP 503)"),
+            },
+        )
+        .expect("archive second clip without collision");
+        assert_eq!(id2, "20270102T113512.042Z-0002");
+
+        // Verify paired audio + JSON sidecar files.
+        assert_eq!(
+            fs::read(dir.join("2027-01-02/20270102T113512.042Z-0001.wav")).unwrap(),
+            wav
+        );
+        let sidecar1: ArchiveRecord = serde_json::from_str(
+            &fs::read_to_string(dir.join("2027-01-02/20270102T113512.042Z-0001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar1.id, id1);
+        assert_eq!(sidecar1.timestamp, "2027-01-02T11:35:12.042Z");
+        assert_eq!(sidecar1.status, "ok");
+        assert_eq!(
+            sidecar1.audio_file,
+            "2027-01-02/20270102T113512.042Z-0001.wav"
+        );
+        assert_eq!(
+            sidecar1.metadata_file,
+            "2027-01-02/20270102T113512.042Z-0001.json"
+        );
+        assert_eq!(sidecar1.text.as_deref(), Some("hello speech therapy"));
+        assert_eq!(sidecar1.error, None);
+
+        // Verify append-only JSONL manifest matches both records.
+        let jsonl = fs::read_to_string(dir.join("transcriptions.jsonl")).unwrap();
+        let lines: Vec<ArchiveRecord> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], sidecar1);
+        assert_eq!(lines[1].id, id2);
+        assert_eq!(lines[1].status, "error");
+        assert_eq!(
+            lines[1].error.as_deref(),
+            Some("Upstream STT error (HTTP 503)")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_to_end_transcription_archives_audio_and_transcript() {
+        let dir = temp_test_dir("archive-e2e");
+
+        // Mock upstream OpenAI-compatible STT server (handles 2 calls: ok, then 503).
+        let upstream = Server::http("127.0.0.1:0").expect("bind mock upstream");
+        let upstream_addr = upstream.server_addr().to_ip().expect("upstream tcp addr");
+        let upstream_handle = std::thread::spawn(move || {
+            for (status, body) in [
+                (
+                    200u16,
+                    r#"{"text":"practice reading aloud","language":"en"}"#,
+                ),
+                (503u16, r#"{"error":"overloaded"}"#),
+            ] {
+                if let Ok(req) = upstream.recv() {
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = req.respond(
+                        Response::from_string(body)
+                            .with_status_code(StatusCode(status))
+                            .with_header(header),
+                    );
+                }
+            }
+        });
+
+        let providers = Providers::from_map(&env_map(&[(
+            "LOCAL_STT_URL",
+            &format!("http://{upstream_addr}/v1"),
+        )]));
+        let proxy = Server::http("127.0.0.1:0").expect("bind proxy");
+        let proxy_addr = proxy.server_addr().to_ip().expect("proxy tcp addr");
+        let cfg = Config {
+            listen: proxy_addr.to_string(),
+            default_model: "local/whisper-1".to_string(),
+            providers,
+            tinyasr: None,
+            vocabulary: Vec::new(),
+            archive: Some(ArchiveConfig::new(dir.clone(), false)),
+        };
+
+        let proxy_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok(req) = proxy.recv() {
+                    handle_request(req, &cfg);
+                }
+            }
+        });
+
+        let build_req_body = |wav: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                b"--testb\r\nContent-Disposition: form-data; name=\"file\"; filename=\"take1.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+            );
+            body.extend_from_slice(wav);
+            body.extend_from_slice(
+                b"\r\n--testb\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--testb--\r\n",
+            );
+            body
+        };
+
+        let url = format!("http://{proxy_addr}/v1/audio/transcriptions");
+
+        // 1. Non-silent WAV -> archived as ok with X-Transcription-Id header.
+        let speech_wav = make_pcm16_wav(&[0, 4000, -4000, 3000]);
+        let res1 = bitreq::post(&url)
+            .with_header("Content-Type", "multipart/form-data; boundary=testb")
+            .with_body(build_req_body(&speech_wav))
+            .send()
+            .expect("send speech clip");
+        assert_eq!(res1.status_code, 200);
+        let id1 = res1
+            .headers
+            .get("x-transcription-id")
+            .expect("X-Transcription-Id header")
+            .clone();
+
+        // 2. Silent WAV -> short-circuited and skipped from archive by default.
+        let silent_wav = make_pcm16_wav(&[0, 0, 10, -10]);
+        let res2 = bitreq::post(&url)
+            .with_header("Content-Type", "multipart/form-data; boundary=testb")
+            .with_body(build_req_body(&silent_wav))
+            .send()
+            .expect("send silent clip");
+        assert_eq!(res2.status_code, 200);
+        assert_eq!(res2.headers.get("x-transcription-id"), None);
+
+        // 3. Upstream 503 -> still archived with status="error" so audio is not lost.
+        let res3 = bitreq::post(&url)
+            .with_header("Content-Type", "multipart/form-data; boundary=testb")
+            .with_body(build_req_body(&speech_wav))
+            .send()
+            .expect("send failing clip");
+        assert_eq!(res3.status_code, 503);
+        let id3 = res3
+            .headers
+            .get("x-transcription-id")
+            .expect("X-Transcription-Id header on error")
+            .clone();
+        assert_ne!(id1, id3);
+
+        proxy_handle.join().unwrap();
+        upstream_handle.join().unwrap();
+
+        let jsonl = fs::read_to_string(dir.join("transcriptions.jsonl")).unwrap();
+        let records: Vec<ArchiveRecord> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, id1);
+        assert_eq!(records[0].status, "ok");
+        assert_eq!(records[0].text.as_deref(), Some("practice reading aloud"));
+        assert_eq!(
+            fs::read(dir.join(&records[0].audio_file)).unwrap(),
+            speech_wav
+        );
+        assert_eq!(records[1].id, id3);
+        assert_eq!(records[1].status, "error");
+        assert_eq!(
+            fs::read(dir.join(&records[1].audio_file)).unwrap(),
+            speech_wav
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

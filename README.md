@@ -22,6 +22,7 @@ Built to plug hosted, local, and self-hosted speech-to-text backends — includi
 - **Model discovery (`/v1/models`)**: Advertises only configured providers' models, plus explicit and live-discovered models from `LOCAL_STT_URL` and every `STT_ENDPOINT_<NAME>_URL`.
 - **Custom vocabulary biasing**: Loads up to 100 domain terms from `STT_VOCABULARY_FILE` and/or `STT_VOCABULARY` and translates them into each provider's native biasing parameter (`context_bias`, `prompt`, `keyterm`, `keyterms`).
 - **Silence short-circuit**: Detects silent PCM16 WAV clips locally before calling upstream so vocabulary biasing terms cannot be hallucinated on silent recordings.
+- **Paired audio & transcript archive**: Optionally records every audio clip alongside a paired sidecar `.json` and append-only `transcriptions.jsonl` log via `STT_ARCHIVE_DIR`, returning the paired ID in `X-Transcription-Id`.
 - **Tiny footprint**: Pure Rust (`tiny_http` + `bitreq` with `rustls`), no async runtime, ~1–2 MB RSS.
 
 ## Supported providers and models
@@ -67,6 +68,8 @@ Configure any subset of providers; only configured providers are advertised by `
 | `PORT` | `18002` | Bind port |
 | `STT_VOCABULARY` | — | Comma-separated vocabulary terms for biasing (max 100 total) |
 | `STT_VOCABULARY_FILE` | — | Path to a newline-separated vocabulary file (`#` lines and blank lines ignored; combined with `STT_VOCABULARY`) |
+| `STT_ARCHIVE_DIR` | — | Optional directory to archive each audio clip (`YYYY-MM-DD/<id>.<ext>`) paired with its metadata/transcript (`YYYY-MM-DD/<id>.json`) and an append-only `transcriptions.jsonl` manifest |
+| `STT_ARCHIVE_INCLUDE_SILENCE` | `false` | Set to `true`/`1` to also archive silent PCM16 WAV clips that short-circuit locally |
 | `MISTRAL_STT_URL` | `https://api.mistral.ai/v1/audio/transcriptions` | Override Mistral upstream URL |
 | `OPENAI_STT_URL` | `https://api.openai.com/v1/audio/transcriptions` | Override OpenAI upstream URL |
 | `GROQ_STT_URL` | `https://api.groq.com/openai/v1/audio/transcriptions` | Override Groq upstream URL |
@@ -145,6 +148,20 @@ Supports `response_format=json` (default) and `response_format=text`.
 curl http://127.0.0.1:18002/v1/health
 # {"status":"ok"}
 ```
+
+### Archive layout
+
+When `STT_ARCHIVE_DIR` is set, every transcribed request gets a unique UTC timestamp ID (returned in the `X-Transcription-Id` response header) and writes:
+
+```text
+<STT_ARCHIVE_DIR>/
+├── transcriptions.jsonl
+└── YYYY-MM-DD/
+    ├── <id>.wav
+    └── <id>.json
+```
+
+Each audio file and its `.json` sidecar share the exact same `<id>` basename, and every record is also appended to `transcriptions.jsonl` with relative `audio_file` and `metadata_file` paths, timestamps, audio duration (for WAV), provider/model, latency, transcript `text`, and any `error`. Pure-silence clips that short-circuit locally are skipped unless `STT_ARCHIVE_INCLUDE_SILENCE=true` is set.
 
 ### Paseo
 
