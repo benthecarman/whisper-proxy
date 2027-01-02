@@ -1,6 +1,8 @@
 {
   lib,
+  pkg-config,
   rustPlatform,
+  sqlite,
 }:
 
 rustPlatform.buildRustPackage {
@@ -15,6 +17,9 @@ rustPlatform.buildRustPackage {
       ./src
     ];
   };
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ sqlite ];
 
   cargoLock = {
     lockFile = ./Cargo.lock;

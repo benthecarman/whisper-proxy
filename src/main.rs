@@ -4,9 +4,11 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -331,19 +333,148 @@ impl Providers {
     }
 }
 
+const ARCHIVE_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS transcriptions (
+    id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    audio_file TEXT NOT NULL,
+    metadata_file TEXT NOT NULL,
+    audio_bytes INTEGER NOT NULL,
+    audio_duration_ms INTEGER,
+    content_type TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    provider TEXT,
+    requested_model TEXT,
+    resolved_model TEXT,
+    requested_language TEXT,
+    detected_language TEXT,
+    prompt TEXT,
+    response_format TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    text TEXT,
+    word_count INTEGER,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcriptions_timestamp_ms
+    ON transcriptions (timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_date
+    ON transcriptions (date);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_status
+    ON transcriptions (status);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_provider_model
+    ON transcriptions (provider, resolved_model);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS transcriptions_fts USING fts5(
+    id UNINDEXED,
+    text,
+    prompt,
+    error,
+    content='transcriptions',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS transcriptions_ai AFTER INSERT ON transcriptions BEGIN
+    INSERT INTO transcriptions_fts(rowid, id, text, prompt, error)
+    VALUES (new.rowid, new.id, new.text, new.prompt, new.error);
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcriptions_ad AFTER DELETE ON transcriptions BEGIN
+    INSERT INTO transcriptions_fts(transcriptions_fts, rowid, id, text, prompt, error)
+    VALUES ('delete', old.rowid, old.id, old.text, old.prompt, old.error);
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcriptions_au AFTER UPDATE ON transcriptions BEGIN
+    INSERT INTO transcriptions_fts(transcriptions_fts, rowid, id, text, prompt, error)
+    VALUES ('delete', old.rowid, old.id, old.text, old.prompt, old.error);
+    INSERT INTO transcriptions_fts(rowid, id, text, prompt, error)
+    VALUES (new.rowid, new.id, new.text, new.prompt, new.error);
+END;
+";
+
 struct ArchiveConfig {
     dir: PathBuf,
     include_silence: bool,
+    db: Mutex<Connection>,
     seq: AtomicU64,
 }
 
 impl ArchiveConfig {
-    fn new(dir: PathBuf, include_silence: bool) -> Self {
-        Self {
+    fn open(dir: PathBuf, include_silence: bool) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let db_path = dir.join("transcriptions.db");
+        let conn = Connection::open(&db_path).map_err(io::Error::other)?;
+        // Rollback journal (DELETE) lets read-only users query the DB directly
+        // without needing write permission to create WAL -shm files.
+        conn.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(io::Error::other)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(io::Error::other)?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)?;
+        conn.execute_batch(ARCHIVE_SCHEMA_SQL)
+            .map_err(io::Error::other)?;
+        Ok(Self {
             dir,
             include_silence,
+            db: Mutex::new(conn),
             seq: AtomicU64::new(0),
-        }
+        })
+    }
+
+    fn insert_record(&self, date: &str, record: &ArchiveRecord) -> io::Result<()> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| io::Error::other("Archive SQLite mutex poisoned"))?;
+        let word_count = record
+            .text
+            .as_deref()
+            .map(|t| t.split_whitespace().count() as i64);
+        conn.execute(
+            "INSERT INTO transcriptions (
+                id, timestamp, timestamp_ms, date, status, audio_file, metadata_file,
+                audio_bytes, audio_duration_ms, content_type, original_filename,
+                provider, requested_model, resolved_model, requested_language,
+                detected_language, prompt, response_format, latency_ms, text,
+                word_count, error
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22
+            )",
+            params![
+                &record.id,
+                &record.timestamp,
+                record.timestamp_ms as i64,
+                date,
+                &record.status,
+                &record.audio_file,
+                &record.metadata_file,
+                record.audio_bytes as i64,
+                record.audio_duration_ms.map(|d| d as i64),
+                &record.content_type,
+                &record.original_filename,
+                &record.provider,
+                &record.requested_model,
+                &record.resolved_model,
+                &record.requested_language,
+                &record.detected_language,
+                &record.prompt,
+                &record.response_format,
+                record.latency_ms as i64,
+                &record.text,
+                word_count,
+                &record.error,
+            ],
+        )
+        .map_err(io::Error::other)?;
+        Ok(())
     }
 }
 
@@ -655,11 +786,14 @@ fn main() {
 
     let archive = read_non_empty_env("STT_ARCHIVE_DIR").map(|raw_dir| {
         let dir = PathBuf::from(raw_dir);
-        if let Err(err) = fs::create_dir_all(&dir) {
-            eprintln!("Failed creating STT_ARCHIVE_DIR ({}): {err}", dir.display());
-            std::process::exit(1);
-        }
-        ArchiveConfig::new(dir, read_bool_env("STT_ARCHIVE_INCLUDE_SILENCE"))
+        ArchiveConfig::open(dir.clone(), read_bool_env("STT_ARCHIVE_INCLUDE_SILENCE"))
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "Failed initializing STT_ARCHIVE_DIR ({}): {err}",
+                    dir.display()
+                );
+                std::process::exit(1);
+            })
     });
 
     let listen = format!("{host}:{port}");
@@ -1491,6 +1625,8 @@ fn archive_transcription_at(
         .append(true)
         .open(archive.dir.join("transcriptions.jsonl"))?;
     log_file.write_all(jsonl_line.as_bytes())?;
+
+    archive.insert_record(&date_dir, &record)?;
 
     Ok(id)
 }
@@ -2517,7 +2653,7 @@ mod tests {
     #[test]
     fn archives_paired_audio_sidecar_and_jsonl() {
         let dir = temp_test_dir("archive-unit");
-        let archive = ArchiveConfig::new(dir.clone(), false);
+        let archive = ArchiveConfig::open(dir.clone(), false).expect("open archive");
         let wav = make_pcm16_wav(&[0, 2000, -2000, 1500]);
         let file = UploadedFile {
             filename: "speech.wav".into(),
@@ -2548,7 +2684,7 @@ mod tests {
         assert_eq!(id1, "20270102T113512.042Z-0001");
 
         // Second archive at the exact same millisecond gets a distinct ID even if sequence resets.
-        let restarted = ArchiveConfig::new(dir.clone(), false);
+        let restarted = ArchiveConfig::open(dir.clone(), false).expect("reopen archive");
         let id2 = archive_transcription_at(
             &restarted,
             ts,
@@ -2608,6 +2744,37 @@ mod tests {
             Some("Upstream STT error (HTTP 503)")
         );
 
+        // Verify SQLite table + FTS5 full-text search index.
+        let conn = Connection::open(dir.join("transcriptions.db")).expect("open sqlite db");
+        let (db_date, db_audio, db_words): (String, String, i64) = conn
+            .query_row(
+                "SELECT date, audio_file, word_count FROM transcriptions WHERE id = ?1",
+                params![&id1],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query archived row");
+        assert_eq!(db_date, "2027-01-02");
+        assert_eq!(db_audio, "2027-01-02/20270102T113512.042Z-0001.wav");
+        assert_eq!(db_words, 3);
+
+        let fts_match: String = conn
+            .query_row(
+                "SELECT t.id FROM transcriptions_fts f JOIN transcriptions t ON t.rowid = f.rowid WHERE transcriptions_fts MATCH 'therapy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts5 search match");
+        assert_eq!(fts_match, id1);
+
+        let error_match: String = conn
+            .query_row(
+                "SELECT t.id FROM transcriptions_fts f JOIN transcriptions t ON t.rowid = f.rowid WHERE transcriptions_fts MATCH '503'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts5 error search match");
+        assert_eq!(error_match, id2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2649,7 +2816,7 @@ mod tests {
             providers,
             tinyasr: None,
             vocabulary: Vec::new(),
-            archive: Some(ArchiveConfig::new(dir.clone(), false)),
+            archive: Some(ArchiveConfig::open(dir.clone(), false).expect("open e2e archive")),
         };
 
         let proxy_handle = std::thread::spawn(move || {
@@ -2734,6 +2901,21 @@ mod tests {
             fs::read(dir.join(&records[1].audio_file)).unwrap(),
             speech_wav
         );
+
+        // Verify SQLite DB has both records and FTS5 finds the speech transcript.
+        let conn = Connection::open(dir.join("transcriptions.db")).expect("open e2e db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcriptions", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, 2);
+        let found: String = conn
+            .query_row(
+                "SELECT t.audio_file FROM transcriptions_fts f JOIN transcriptions t ON t.rowid = f.rowid WHERE transcriptions_fts MATCH 'reading aloud'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts5 e2e search");
+        assert_eq!(found, records[0].audio_file);
 
         let _ = fs::remove_dir_all(&dir);
     }
